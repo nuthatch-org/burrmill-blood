@@ -2,9 +2,59 @@
 
 A parallel rewrite of [burrmill](https://github.com/nuthatch-org/burrmill), an analytical SQL engine, in the [Blood](https://github.com/anomalyco/blood) language.
 
-## Goal
+## North star
 
-Find out, with measured numbers, whether Blood can run columnar analytics (scan, filter, aggregation) correctly and competitively. Every result is checked differentially against the Rust burrmill engine and against DuckDB.
+Beat DuckDB on Parquet with fair, apples-to-apples, reproducible benchmarks: same dataset, same queries, same input files, cold and warm clearly labeled, zero cherry-picking. Every speed claim must be backed by bit-for-bit, row-for-row differential parity against DuckDB, including adversarial non-happy-path cases.
+
+**Status: not beating DuckDB at SF10 yet.** M1 proved correctness parity. An active optimization sprint is working on LLVM IR and auto-vectorization, 8-thread morsel-driven execution, and a native Parquet scanner.
+
+## M1 correctness (measured)
+
+M1 is a standalone Blood 0.0.22 kernel for TPC-H Q6 and Q1 style scan, filter and aggregation, ported from [nuthatch-org/burrmill#683](https://github.com/nuthatch-org/burrmill/pull/683) (head `771fc2a`). Code, harness and receipts live under [`spikes/blood-kernel/`](spikes/blood-kernel/).
+
+**DuckDB differential: 627/627 passed; property/fuzz: 10000/10000 passed; damaged input: 1116/1116 refused cleanly**
+
+| Category | Passed |
+|---|---|
+| TPC-H shaped and predicate boundaries | 51/51 |
+| NULLs | 36/36 |
+| Empty, single-row and batch boundaries | 99/99 |
+| High-cardinality and skewed keys | 18/18 |
+| int64/float64 boundaries, NaN, infinities, overflow | 389/389 |
+| String edge cases | 34/34 |
+| **Total DuckDB differential** | **627/627** |
+| Property/fuzz, random inputs (seed 20261225) | 10000/10000 |
+| Damaged input (clean error, nonzero exit, no crash; no DuckDB oracle for this file format) | 1116/1116 |
+
+On real data, Q6 (1 row) and Q1 (4 rows) match DuckDB over Parquet exactly on SF1 (6,001,215 rows) and SF10 (59,986,052 rows). Oracle: DuckDB v2.0.1, one thread, no tolerance.
+
+## M1 speed at TPC-H SF10 (measured, warm median ms, n=10)
+
+| Engine | Threads | Q6 | Q1 |
+|---|---|---|---|
+| Blood 0.0.22 kernel | 1 | 1651 | 2786 |
+| Rust twin (same algorithm) | 1 | 1628 | 1798 |
+| DuckDB over Parquet | 1 | 1161 | 2263 |
+| burrmill (Rust) | 1 | 2068 | 4171 |
+| DuckDB over Parquet | 8 | 262 | 477 |
+| burrmill (Rust) | 8 | 368 | 629 |
+
+**Fairness caveat:** in M1 the Blood kernel and the Rust twin read a raw columnar file converted ahead of time, while DuckDB and burrmill decode the Parquet files. The conversion is not in the timings. So these rows are not yet apples-to-apples on input. The Blood kernel alone was 9% to 37% slower than the same algorithm in Rust.
+
+**Active sprint: not beating DuckDB at SF10 yet.** Work in progress: LLVM IR and auto-vectorization, 8-thread morsel-driven execution, and a native Parquet scanner so Blood reads the exact same `.parquet` files as DuckDB.
+
+Full results, cold rows, SF1, memory, and the "What isn't proven" section: [`spikes/blood-kernel/BENCHMARK.md`](spikes/blood-kernel/BENCHMARK.md). Demo clip: [`spikes/blood-kernel/demo/blood-kernel-demo.mp4`](spikes/blood-kernel/demo/blood-kernel-demo.mp4) (24.6 s; versions and Q6 answers run live, parity and benchmark screens show recorded receipts and say so).
+
+## Reproduce M1
+
+```sh
+cd spikes/blood-kernel
+scripts/build.sh                     # Blood kernel, Rust twin, converter
+python3 harness/differential.py --no-burrmill
+python3 harness/bench.py --sf 1 10
+```
+
+Set `BURRMILL_SRC` or `BURRMILL_BIN` to include Rust burrmill, and drop `--no-burrmill` to compare it too. `DUCKDB` and `TPCH` override the DuckDB CLI and dataset paths.
 
 ## Relationship to Rust burrmill
 
@@ -16,7 +66,7 @@ Blood is pre-alpha (pinned at v0.0.22, or the latest working release if that one
 
 ## Roadmap
 
-1. **M1:** Columnar scan/filter/aggregation kernel in Blood, a head-to-head Rust burrmill vs Blood vs DuckDB benchmark, and a roughly 25-second terminal demo clip.
+1. **M1:** Columnar scan/filter/aggregation kernel in Blood, a head-to-head Rust burrmill vs Blood vs DuckDB benchmark, and a roughly 25-second terminal demo clip. Landed under `spikes/blood-kernel/`.
 2. **M2:** Standalone CSV and Parquet reader in Blood, differentially tested against Rust burrmill and DuckDB.
 3. **M3:** SQL parser and planner in Blood, verified differentially against DuckDB as the oracle.
 
@@ -28,7 +78,7 @@ Real Blood compiler or stdlib bugs found here are reported to [`anomalyco/blood`
 
 ## Verification
 
-See [verify.md](verify.md) for the checklist every change must pass.
+See [verify.md](verify.md) for the checklist every change must pass, and [docs/](docs/) for product, design and security notes.
 
 ## License
 
