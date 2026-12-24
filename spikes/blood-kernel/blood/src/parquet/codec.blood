@@ -1,0 +1,111 @@
+namespace bkernel;
+
+/// Page decompression (Snappy here, Zstd from std) and the RLE / bit-packed hybrid.
+/// Page buffers carry `PAD` spare bytes so 8-byte loads and stores near the end stay inside.
+const PAD: u64 = 16
+
+fn bad_snappy() -> Bad { bad("damaged Snappy page") }
+
+/// Raw Snappy block into `out[0..want]`; `out` has at least `want + PAD` bytes.
+fn snappy_into(src: [u8], mut out: Vec<u8>, want: u64) fails { Bad } {
+    let pos: u64 = 0
+    let n = th_varint(src, mut pos)?
+    if n != want { fail bad_snappy() }
+    let at: u64 = 0
+    let end = src.len()
+    while pos < end {
+        let tag = src[pos]
+        pos = pos + 1
+        let kind = tag & 3
+        if kind == 0 {
+            let len = (tag >> 2).to_u64() + 1
+            if len > 60 {
+                let extra = len - 60
+                if extra > end - pos { fail bad_snappy() }
+                len = 0
+                for i in 0..extra { len = len | (src[pos + i].to_u64() << (i * 8)) }
+                len = len + 1
+                pos = pos + extra
+            }
+            if len > end - pos || len > want - at { fail bad_snappy() }
+            if len <= 16 && end - pos >= 16 {
+                std.bytes.store_u64_le_slice(mut out, at, std.bytes.load_u64_le(src, pos))
+                std.bytes.store_u64_le_slice(mut out, at + 8, std.bytes.load_u64_le(src, pos + 8))
+            } else {
+                out.copy_from_slice(at, src, pos, len)
+            }
+            pos = pos + len
+            at = at + len
+        } else {
+            let len: u64 = 0
+            let off: u64 = 0
+            if kind == 1 {
+                if pos >= end { fail bad_snappy() }
+                len = ((tag >> 2) & 7).to_u64() + 4
+                off = ((tag >> 5).to_u64() << 8) | src[pos].to_u64()
+                pos = pos + 1
+            } else {
+                let width: u64 = if kind == 2 { 2 } else { 4 }
+                if width > end - pos { fail bad_snappy() }
+                len = (tag >> 2).to_u64() + 1
+                for i in 0..width { off = off | (src[pos + i].to_u64() << (i * 8)) }
+                pos = pos + width
+            }
+            if off == 0 || off > at || len > want - at { fail bad_snappy() }
+            if off >= 8 {
+                // len is at most 64, and PAD covers the last store's overshoot.
+                let done: u64 = 0
+                while done < len {
+                    let word = std.bytes.load_u64_le(out.view_of(), at + done - off)
+                    std.bytes.store_u64_le_slice(mut out, at + done, word)
+                    done = done + 8
+                }
+            } else {
+                for i in 0..len { out[at + i] = out[at + i - off] }
+            }
+            at = at + len
+        }
+    }
+    if at != want { fail bad_snappy() }
+}
+
+/// Decodes `n` values of `width` bits from `d[pos..end]` into `out[0..n]`. `d` is padded.
+fn hybrid(d: [u8], mut pos: u64, end: u64, width: u64, n: u64, mut out: Vec<u32>) fails { Bad } {
+    if width > 32 { fail bad("bad bit width") }
+    let mask: u64 = (1u64 << width) - 1
+    let at: u64 = 0
+    while at < n {
+        let h = th_varint(d, mut pos)?
+        if pos > end { fail bad("truncated page") }
+        let count = h >> 1
+        if count == 0 { fail bad("empty run in page") }
+        if h & 1 == 1 {
+            // Bit-packed groups of 8 values: `width` bytes each.
+            if count > 268_435_456 { fail bad("bad run length") }
+            let bytes = count * width
+            if bytes > end - pos { fail bad("truncated page") }
+            let take = count * 8
+            if take > n - at { take = n - at }
+            let bit: u64 = pos * 8
+            for i in 0..take {
+                let w = std.bytes.load_u64_le(d, bit >> 3) >> (bit & 7)
+                out[at + i] = (w & mask).to_u32()
+                bit = bit + width
+            }
+            pos = pos + bytes
+            at = at + take
+        } else {
+            let bytes = (width + 7) / 8
+            if bytes > end - pos { fail bad("truncated page") }
+            let v: u64 = 0
+            for i in 0..bytes { v = v | (d[pos + i].to_u64() << (i * 8)) }
+            if v > mask { fail bad("bad run value") }
+            pos = pos + bytes
+            let take = count
+            if take > n - at { take = n - at }
+            let x = v.to_u32()
+            for i in 0..take { out[at + i] = x }
+            at = at + take
+        }
+    }
+}

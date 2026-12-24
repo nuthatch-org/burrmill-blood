@@ -9,8 +9,9 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.
     }
     if words.len() < 2 { fail bad("usage: burrmill-blood q6|q1 FILE, or agg FILE VALUE [KEY]") }
     let start = std.perf.now_ns()
-    let d = std.sys.Fs.read(words[1])?
-    let t = parse(d)?
+    let loaded_table = load(words)?
+    let d = loaded_table.d.view_of()
+    let t = loaded_table.t
     let loaded = std.perf.now_ns()
     let a0 = std.perf.heap_allocs()
     let b0 = std.perf.heap_bytes()
@@ -36,6 +37,33 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.
         let bytes = b1 - b0
         std.sys.Stdio.eprintln("load_ns=$load_ns kernel_ns=$kernel_ns kernel_allocs=$allocs kernel_alloc_bytes=$bytes total_allocs=$a1")
     }
+}
+
+/// A BKC1 file, or Parquet: a `.parquet` file or a directory of them.
+fn load(words: Vec<str>) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let path: str = words[1].clone()
+    let parquet = path.ends_with(".parquet") || try {
+        std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !parquet {
+        let d = std.sys.Fs.read(path)?
+        let t = parse(d)?
+        return Loaded { d: move d, t: move t }
+    }
+    let names: Vec<str> = []
+    if words[0] == "q6" {
+        for n in ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"] { names.push(n.clone()) }
+    } else if words[0] == "q1" {
+        for n in ["l_shipdate", "l_returnflag", "l_linestatus", "l_quantity", "l_extendedprice", "l_discount", "l_tax"] { names.push(n.clone()) }
+    } else if words[0] == "agg" && words.len() >= 3 {
+        names.push(words[2].clone())
+        if words.len() > 3 && words[3] != words[2] { names.push(words[3].clone()) }
+    } else {
+        fail bad("unknown query")
+    }
+    load_parquet(path, words[0], names, words[0] == "q1")?
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
