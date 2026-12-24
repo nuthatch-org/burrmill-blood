@@ -40,7 +40,7 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
-        run(std.os.args())?
+        provide { std.tasks.PoolTasks } { run_any(std.os.args())? }
         0
     } catch {
         Bad.Msg { text } => {

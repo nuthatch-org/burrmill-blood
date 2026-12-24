@@ -1,0 +1,39 @@
+Correctness first. DuckDB differential 627/627, property/fuzz 10000/10000, damaged input 1116/1116, at each of 4 thread/morsel settings.
+TPC-H SF1, n=10, Apple M5 Pro arm64, 18 CPUs {'Super': 6, 'Performance': 12}, 48 GiB, macOS 26.5.1, load 3.1 before, 3.3 after
+blood 0.0.22 (#609f4152, store vintage #97d9c993); DuckDB v2.0.1 (Cyanoptera) 8d78114e90; rustc 1.98.1 (48a229cea 2026-09-01); burrmill d725a7a
+
+Q6
+engine                 thr    cold ms med (min-max)    warm ms med (min-max)  RSS MiB   load kernel  wrong runs
+blood M1 serial          1               52 (51-53)               48 (46-49)      162     32     11  0/20
+rust twin                1               53 (51-53)               48 (47-49)      162     32     12  0/20
+blood morsel t1          1               59 (58-60)               36 (35-37)      162     22     11  0/20
+duckdb parquet t1        1               80 (76-82)               77 (75-78)       47      -      -  0/20
+duckdb native t1         1               70 (69-70)               42 (41-42)       79      -      -  0/20
+burrmill parquet t1      1            114 (113-116)               74 (74-75)       51      -      -  0/20
+blood morsel t4          4               38 (38-39)               16 (16-17)      162      9      4  0/20
+duckdb parquet t4        4               43 (42-44)               41 (41-42)       84      -      -  0/20
+duckdb native t4         4               41 (39-41)               31 (30-32)       80      -      -  0/20
+burrmill parquet t4      4               47 (46-48)               32 (31-33)       62      -      -  0/20
+blood morsel t8          8               37 (37-39)               15 (15-15)      162      9      3  0/20
+duckdb parquet t8        8               38 (37-39)               37 (36-38)      118      -      -  0/20
+duckdb native t8         8               35 (34-36)               29 (29-30)       82      -      -  0/20
+burrmill parquet t8      8               38 (36-39)               28 (27-28)       78      -      -  0/20
+cold runs: at most 0.0% of input pages still resident after eviction
+
+Q1
+engine                 thr    cold ms med (min-max)    warm ms med (min-max)  RSS MiB   load kernel  wrong runs
+blood M1 serial          1               90 (89-90)               84 (83-88)      220     44     35  0/20
+rust twin                1               86 (85-88)               80 (79-81)      219     43     31  0/20
+blood morsel t1          1            107 (106-108)               75 (75-76)      220     31     42  0/20
+duckdb parquet t1        1            165 (165-167)            165 (164-166)       95      -      -  0/20
+duckdb native t1         1            117 (115-118)               82 (81-83)       87      -      -  20/20
+burrmill parquet t1      1            239 (238-243)            201 (200-202)       54      -      -  0/20
+blood morsel t4          4               59 (58-60)               28 (28-29)      221     13     12  0/20
+duckdb parquet t4        4               68 (67-69)               67 (66-67)      132      -      -  0/20
+duckdb native t4         4               58 (57-59)               44 (43-45)       89      -      -  20/20
+burrmill parquet t4      4               77 (77-78)               63 (62-64)       67      -      -  0/20
+blood morsel t8          8               52 (51-53)               21 (21-22)      222     11      7  0/20
+duckdb parquet t8        8               55 (54-58)               53 (52-54)      178      -      -  0/20
+duckdb native t8         8               46 (45-48)               38 (38-39)       92      -      -  20/20
+burrmill parquet t8      8               58 (56-58)               48 (47-50)       86      -      -  0/20
+cold runs: at most 0.0% of input pages still resident after eviction
