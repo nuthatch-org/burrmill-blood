@@ -2,28 +2,28 @@ Correctness first (Parquet input, DuckDB differential):
   M1 cases 627/627, layouts and pruning 1147/1147, property/fuzz 10000/10000
   damaged: refused 525/525, no trap or hang 5400/5400
 
-TPC-H SF10 lineitem Parquet, 10 runs each, 13th Gen Intel(R) Core(TM) i9-13980HX (x86_64), 32 CPUs visible, load 24.1 before, 13.0 after
+TPC-H SF10 lineitem Parquet, 10 runs each, 13th Gen Intel(R) Core(TM) i9-13980HX (x86_64), 32 CPUs visible, load 9.9 before, 11.9 after
 
 Q6  answer sha256 d644cf8b3157b841
 engine                     thr    cold ms med (min-max)    warm ms med (min-max)  RSS MiB  runs differing
-blood parquet                1         3564 (2876-6253)         2792 (2053-4677)     1634  0
-duckdb parquet t1            1          1351 (956-3810)         1826 (1361-2882)      237  0
-burrmill parquet t1          1        3704 (2506-21703)         2369 (1988-4732)       81  0
-duckdb parquet t8            8           703 (686-1007)            338 (282-882)      344  0
-burrmill parquet t8          8           606 (551-1043)           617 (445-1312)      121  0
-ref: blood raw file (M1)     1         2804 (2019-7348)         1892 (1354-3086)     1605  0
-  blood parquet, warm medians: load+decode 2232 ms, kernel 561 ms, heap allocations 8888 (2 in the kernel)
-  ref: blood raw file (M1), warm medians: load+decode 1264 ms, kernel 595 ms, heap allocations 10 (2 in the kernel)
+blood parquet                1         2627 (2286-3040)         1772 (1655-2175)     1630  0
+duckdb parquet t1            1           947 (769-1094)          1072 (891-1195)      224  0
+burrmill parquet t1          1         2393 (2187-3109)         1730 (1596-2389)       79  0
+duckdb parquet t8            8            695 (664-710)            233 (208-363)      341  0
+burrmill parquet t8          8            555 (545-708)            297 (266-471)      119  0
+ref: blood raw file (M1)     1         1770 (1595-3496)         1243 (1137-1555)     1604  0
+  blood parquet, warm medians: load+decode 1473 ms, kernel 322 ms, heap allocations 8888 (2 in the kernel)
+  ref: blood raw file (M1), warm medians: load+decode 948 ms, kernel 297 ms, heap allocations 10 (2 in the kernel)
   heap allocations not measured for DuckDB and burrmill
 
 Q1  answer sha256 1b642725ff07d444
 engine                     thr    cold ms med (min-max)    warm ms med (min-max)  RSS MiB  runs differing
-blood parquet                1         5350 (3985-9408)         2947 (2561-8931)     2182  0
-duckdb parquet t1            1         4070 (2710-7548)         2785 (2401-5186)      665  0
-burrmill parquet t1          1        7670 (5883-12190)         4620 (4129-8438)       83  0
-duckdb parquet t8            8           759 (708-1352)            468 (446-774)      787  0
-burrmill parquet t8          8          1179 (823-2051)           664 (611-1157)      122  0
-ref: blood raw file (M1)     1        5482 (3667-10605)         3006 (2573-5591)     4098  0
-  blood parquet, warm medians: load+decode 2170 ms, kernel 849 ms, heap allocations 14324 (22 in the kernel)
-  ref: blood raw file (M1), warm medians: load+decode 2180 ms, kernel 851 ms, heap allocations 33 (22 in the kernel)
+blood parquet                1         3918 (3174-4265)         2367 (2223-3612)     2183  0
+duckdb parquet t1            1         3072 (2573-6536)         2476 (2150-3527)      628  0
+burrmill parquet t1          1        5762 (5528-11143)         4436 (3948-6150)       82  0
+duckdb parquet t8            8           729 (702-1348)            540 (472-859)      788  0
+burrmill parquet t8          8           906 (857-1917)           738 (605-1216)      124  0
+ref: blood raw file (M1)     1        4779 (3684-10778)         2942 (2414-4013)     4098  0
+  blood parquet, warm medians: load+decode 1610 ms, kernel 756 ms, heap allocations 14324 (22 in the kernel)
+  ref: blood raw file (M1), warm medians: load+decode 2023 ms, kernel 883 ms, heap allocations 33 (22 in the kernel)
   heap allocations not measured for DuckDB and burrmill

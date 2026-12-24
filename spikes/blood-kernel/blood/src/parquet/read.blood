@@ -176,6 +176,20 @@ fn gather(index: [u32], nums: [u64], mut out: [u8], base: u64) {
     }
 }
 
+/// The same for four byte values (dates).
+fn gather4(index: [u32], nums: [u64], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        std.bytes.store_u32_le_slice(mut out, base + i * 4, nums[index[i].to_u64()].to_u32())
+    }
+}
+
+/// The same for one byte strings.
+fn gather1(index: [u32], bytes: [u8], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        out[base + i] = bytes[index[i].to_u64()]
+    }
+}
+
 /// One data page: definition levels, then PLAIN values or dictionary indexes.
 fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
     let n = p.values
@@ -215,7 +229,9 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
     }
     // `v` counts present values; a NULL row keeps zero in its slot.
     let v: u64 = 0
-    if k.physical == PT_BYTE_ARRAY {
+    if k.physical == PT_BYTE_ARRAY && dictionary && !k.optional && k.ty == 5 {
+        gather1(s.index.view_of()[0..n], s.dict.view_of(), mut out, to.data_at + to.row)
+    } else if k.physical == PT_BYTE_ARRAY {
         for i in 0..n {
             let row = to.row + i
             if !k.optional || s.levels[i] != 0 {
@@ -255,6 +271,8 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
             out.copy_from_slice(to.data_at + to.row * w, s.page.view_of(), pos, n * w)
         } else if direct && w == 8 {
             gather(s.index.view_of()[0..n], s.dict_nums.view_of(), mut out, to.data_at + to.row * 8)
+        } else if direct {
+            gather4(s.index.view_of()[0..n], s.dict_nums.view_of(), mut out, to.data_at + to.row * 4)
         } else {
             for i in 0..n {
                 if k.optional && s.levels[i] == 0 { continue }
