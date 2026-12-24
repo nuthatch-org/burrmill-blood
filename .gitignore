@@ -1,0 +1,28 @@
+# Build artifacts
+target/
+build/
+out/
+dist/
+*.o
+*.a
+*.so
+*.dylib
+*.wasm
+.blood/
+blood-cache/
+
+# Benchmark temp data and profiles
+bench/data/
+bench/tmp/
+*.parquet.tmp
+*.csv.tmp
+perf.data*
+flamegraph*.svg
+dhat-heap.json
+callgrind.out.*
+
+# OS junk
+.DS_Store
+Thumbs.db
+*.swp
+*~
