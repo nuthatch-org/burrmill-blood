@@ -168,6 +168,13 @@ fn store_num(mut out: Vec<u8>, k: Kind, to: Dest, row: u64, v: u64) {
     }
 }
 
+/// Writes `nums[index[i]]` as consecutive words from `base`.
+fn gather(index: [u32], nums: [u64], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        std.bytes.store_u64_le_slice(mut out, base + i * 8, nums[index[i].to_u64()])
+    }
+}
+
 /// One data page: definition levels, then PLAIN values or dictionary indexes.
 fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
     let n = p.values
@@ -181,7 +188,7 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
         if l > end - 4 { fail bad("truncated page") }
         pos = 4
         if s.levels.len() < n { s.levels = std.Vec.filled(n, 0u32) }
-        hybrid(s.page.view_of(), mut pos, 4 + l, 1, n, mut s.levels)?
+        let _ = hybrid(s.page.view_of(), mut pos, 4 + l, 1, n, mut s.levels)?
         pos = 4 + l
         present = 0
         for i in 0..n {
@@ -198,11 +205,9 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
             let bits = s.page[pos].to_u64()
             pos = pos + 1
             if s.index.len() < present { s.index = std.Vec.filled(present, 0u32) }
-            hybrid(s.page.view_of(), mut pos, end, bits, present, mut s.index)?
+            let top = hybrid(s.page.view_of(), mut pos, end, bits, present, mut s.index)?
             let size = if k.physical == PT_BYTE_ARRAY { s.dict_ends.len() } else { s.dict_nums.len() }
-            for i in 0..present {
-                if s.index[i].to_u64() >= size { fail bad("dictionary index out of range") }
-            }
+            if top.to_u64() >= size { fail bad("dictionary index out of range") }
         }
     } else if p.encoding != 0 {
         fail bad("unsupported page encoding")
@@ -248,10 +253,7 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
         if direct && !dictionary {
             out.copy_from_slice(to.data_at + to.row * w, s.page.view_of(), pos, n * w)
         } else if direct && w == 8 {
-            let base = to.data_at + to.row * 8
-            for i in 0..n {
-                std.bytes.store_u64_le_slice(mut out, base + i * 8, s.dict_nums[s.index[i].to_u64()])
-            }
+            gather(s.index.view_of()[0..n], s.dict_nums.view_of(), mut out, to.data_at + to.row * 8)
         } else {
             for i in 0..n {
                 if k.optional && s.levels[i] == 0 { continue }
@@ -273,6 +275,8 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
 /// Every page of one column chunk, `rows` values in all.
 fn read_chunk(d: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
     if c.ty != k.physical || c.values != rows { fail bad("column chunk disagrees with the schema") }
+    // An empty row group has chunks with no pages.
+    if rows == 0 { return }
     let start = c.data_page
     if c.dict_page > 0 && c.dict_page < start { start = c.dict_page }
     if start < 4 || start > d.len() || c.size > d.len() - start { fail bad("column chunk is outside the file") }
