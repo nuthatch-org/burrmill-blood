@@ -1,13 +1,46 @@
 namespace bkernel;
 
-/// TPC-H Q6: the filtered sum of price times discount.
-pub fn q6(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
-    let ship = t.typed("l_shipdate", 2)?
-    let disc = t.typed("l_discount", 1)?
-    let qty = t.typed("l_quantity", 1)?
-    let price = t.typed("l_extendedprice", 1)?
-    let total = Sum {}
-    for i in 0..t.rows {
+/// Rows per block in the fast paths. A block is a slice of fixed length, so LLVM can drop the
+/// per-row bounds checks. A block that could overflow is redone row by row, so errors match.
+const Q6_BLOCK: u64 = 64
+
+/// The values of one Q6 block, or `wild` when a selected price is too big to multiply unchecked.
+struct Part { sum: i64, n: u64, wild: bool }
+
+/// With no NULLs, `|price| <= 2^40` and a discount of at most 7, 64 products cannot leave i64.
+@inline(always)
+@overflow(wrap)
+fn q6_block(d: [u8], ship: Col, disc: Col, qty: Col, price: Col, from: u64) -> Part {
+    let ss = d[ship.data_at + from * 4..ship.data_at + from * 4 + Q6_BLOCK * 4]
+    let ds = d[disc.data_at + from * 8..disc.data_at + from * 8 + Q6_BLOCK * 8]
+    let qs = d[qty.data_at + from * 8..qty.data_at + from * 8 + Q6_BLOCK * 8]
+    let ps = d[price.data_at + from * 8..price.data_at + from * 8 + Q6_BLOCK * 8]
+    let sum: i64 = 0
+    let n: u64 = 0
+    let wild: u64 = 0
+    for i in 0..Q6_BLOCK {
+        let s = std.bytes.load_u32_le(ss, i * 4).to_i32()
+        let dc = std.bytes.load_u64_le(ds, i * 8)
+        let q = std.bytes.load_u64_le(qs, i * 8).to_i64()
+        let x = std.bytes.load_u64_le(ps, i * 8)
+        // Not `&&`: it keeps a branch on the date. Blood has no `&` on bool.
+        let a: u64 = if s >= 8766 { 1 } else { 0 }
+        let b: u64 = if s < 9131 { 1 } else { 0 }
+        let c: u64 = if dc.wrapping_sub(5) <= 2 { 1 } else { 0 }
+        let e: u64 = if q < 2400 { 1 } else { 0 }
+        let sel = a & b & c & e
+        let big: u64 = if x.wrapping_add(1 << 40) > (1 << 41) { 1 } else { 0 }
+        let mask = 0u64.wrapping_sub(sel)
+        sum = sum + (x * dc & mask).to_i64()
+        n = n + sel
+        wild = wild | (big & sel)
+    }
+    Part { sum: sum, n: n, wild: wild != 0 }
+}
+
+/// Q6 one row at a time: NULLs, the tail, and any block the fast path gives up on.
+fn q6_rows(d: [u8], ship: Col, disc: Col, qty: Col, price: Col, from: u64, to: u64, mut total: Sum) fails { Bad } {
+    for i in from..to {
         if !valid(d, ship, i) || !valid(d, disc, i) || !valid(d, qty, i) { continue }
         let s = get_date(d, ship, i)
         let dc = get_i64(d, disc, i)
@@ -15,6 +48,29 @@ pub fn q6(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
             add(mut total, mul(get_i64(d, price, i), dc)?)
         }
     }
+}
+
+/// TPC-H Q6: the filtered sum of price times discount.
+pub fn q6(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
+    let ship = t.typed("l_shipdate", 2)?
+    let disc = t.typed("l_discount", 1)?
+    let qty = t.typed("l_quantity", 1)?
+    let price = t.typed("l_extendedprice", 1)?
+    let total = Sum {}
+    let done: u64 = 0
+    if !(ship.has_valid || disc.has_valid || qty.has_valid || price.has_valid) {
+        for b in 0..t.rows / Q6_BLOCK {
+            let from = b * Q6_BLOCK
+            let part = q6_block(d, ship, disc, qty, price, from)
+            if part.wild {
+                q6_rows(d, ship, disc, qty, price, from, from + Q6_BLOCK, mut total)?
+            } else {
+                add_block(mut total, part.sum, part.n)
+            }
+        }
+        done = t.rows / Q6_BLOCK * Q6_BLOCK
+    }
+    q6_rows(d, ship, disc, qty, price, done, t.rows, mut total)?
     out.push_str("revenue\n")
     push_sum(mut out, total)
     out.push_str("\n")
@@ -40,19 +96,79 @@ fn push_avg(mut out: std.bytes.Bytes, s: Sum, has_sum: bool) fails { Bad } {
     }
 }
 
-/// TPC-H Q1: grouped sums and averages. Groups live in a slot per (flag, status); 256 is NULL.
-pub fn q1(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
-    let ship = t.typed("l_shipdate", 2)?
-    let flag = t.typed("l_returnflag", 5)?
-    let status = t.typed("l_linestatus", 5)?
-    let qty = t.typed("l_quantity", 1)?
-    let price = t.typed("l_extendedprice", 1)?
-    let disc = t.typed("l_discount", 1)?
-    let tax = t.typed("l_tax", 1)?
-    let slot: Vec<u32> = Vec.with_capacity(66049)
-    for _ in 0..66049u64 { slot.push(0u32) }
-    let groups: Vec<Group> = Vec.with_capacity(8)
-    for i in 0..t.rows {
+const Q1_BLOCK: u64 = 256
+
+@derive(Copy)
+struct Cols { ship: Col, flag: Col, status: Col, qty: Col, price: Col, disc: Col, tax: Col }
+
+/// The slot's group for `key`, made on first sight.
+@inline(always)
+fn group_of(key: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> u64 {
+    if slot[key] == 0 {
+        groups.push(Group { key: key, qty: Sum {}, price: Sum {}, disc_price: Sum {}, charge: Sum {}, disc: Sum {} })
+        slot[key] = groups.len().to_u32()
+    }
+    slot[key].to_u64() - 1
+}
+
+/// Adds one NULL-free block into the groups, or returns false having added nothing: more than
+/// eight groups, or a value past the bounds below. With |qty| and |price| under 2^30 and |disc|
+/// and |tax| under 2^10, no check in the row path can fire and 256 charges fit in i64.
+@inline(always)
+@overflow(wrap)
+fn q1_block(d: [u8], c: Cols, from: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> bool {
+    let ss = d[c.ship.data_at + from * 4..c.ship.data_at + from * 4 + Q1_BLOCK * 4]
+    let fs = d[c.flag.data_at + from..c.flag.data_at + from + Q1_BLOCK]
+    let ls = d[c.status.data_at + from..c.status.data_at + from + Q1_BLOCK]
+    let qs = d[c.qty.data_at + from * 8..c.qty.data_at + from * 8 + Q1_BLOCK * 8]
+    let ps = d[c.price.data_at + from * 8..c.price.data_at + from * 8 + Q1_BLOCK * 8]
+    let ds = d[c.disc.data_at + from * 8..c.disc.data_at + from * 8 + Q1_BLOCK * 8]
+    let ts = d[c.tax.data_at + from * 8..c.tax.data_at + from * 8 + Q1_BLOCK * 8]
+    // Per group, eight apart: rows, qty, price, disc, disc_price, charge.
+    let acc: [i64; 64] = [0i64; 64]
+    for i in 0..Q1_BLOCK {
+        if std.bytes.load_u32_le(ss, i * 4).to_i32() > 10471 { continue }
+        let q = std.bytes.load_u64_le(qs, i * 8)
+        let p = std.bytes.load_u64_le(ps, i * 8)
+        let dc = std.bytes.load_u64_le(ds, i * 8)
+        let tx = std.bytes.load_u64_le(ts, i * 8)
+        // One test for all four: any bit left over means a value is out of range.
+        let wide = (q.wrapping_add(1 << 30) >> 31) | (p.wrapping_add(1 << 30) >> 31)
+            | (dc.wrapping_add(1 << 10) >> 11) | (tx.wrapping_add(1 << 10) >> 11)
+        let g = group_of(fs[i].to_u64() * 257 + ls[i].to_u64(), mut slot, mut groups)
+        if wide != 0 || g >= 8 { return false }
+        let at = (g & 7) * 8
+        let dp = p.to_i64() * (100 - dc.to_i64())
+        acc[at] = acc[at] + 1
+        acc[at + 1] = acc[at + 1] + q.to_i64()
+        acc[at + 2] = acc[at + 2] + p.to_i64()
+        acc[at + 3] = acc[at + 3] + dc.to_i64()
+        acc[at + 4] = acc[at + 4] + dp
+        acc[at + 5] = acc[at + 5] + dp * (100 + tx.to_i64())
+    }
+    for g in 0..8u64 {
+        let n = acc[g * 8].to_u64()
+        if n == 0 { continue }
+        groups[g].rows = groups[g].rows + n
+        add_block(mut groups[g].qty, acc[g * 8 + 1], n)
+        add_block(mut groups[g].price, acc[g * 8 + 2], n)
+        add_block(mut groups[g].disc, acc[g * 8 + 3], n)
+        add_block(mut groups[g].disc_price, acc[g * 8 + 4], n)
+        add_block(mut groups[g].charge, acc[g * 8 + 5], n)
+    }
+    true
+}
+
+/// Q1 one row at a time: NULLs, the tail, and any block the fast path gives up on.
+fn q1_rows(d: [u8], c: Cols, from: u64, to: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) fails { Bad } {
+    let ship = c.ship
+    let flag = c.flag
+    let status = c.status
+    let qty = c.qty
+    let price = c.price
+    let disc = c.disc
+    let tax = c.tax
+    for i in from..to {
         if !valid(d, ship, i) || get_date(d, ship, i) > 10471 { continue }
         let f: u64 = if valid(d, flag, i) { d[flag.data_at + i].to_u64() } else { 256 }
         let s: u64 = if valid(d, status, i) { d[status.data_at + i].to_u64() } else { 256 }
@@ -78,6 +194,33 @@ pub fn q1(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
             }
         }
     }
+}
+
+/// TPC-H Q1: grouped sums and averages. Groups live in a slot per (flag, status); 256 is NULL.
+pub fn q1(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
+    let ship = t.typed("l_shipdate", 2)?
+    let flag = t.typed("l_returnflag", 5)?
+    let status = t.typed("l_linestatus", 5)?
+    let qty = t.typed("l_quantity", 1)?
+    let price = t.typed("l_extendedprice", 1)?
+    let disc = t.typed("l_discount", 1)?
+    let tax = t.typed("l_tax", 1)?
+    let slot: Vec<u32> = Vec.with_capacity(66049)
+    for _ in 0..66049u64 { slot.push(0u32) }
+    let groups: Vec<Group> = Vec.with_capacity(8)
+    let cols = Cols { ship: ship, flag: flag, status: status, qty: qty, price: price, disc: disc, tax: tax }
+    let done: u64 = 0
+    if !(ship.has_valid || flag.has_valid || status.has_valid || qty.has_valid || price.has_valid
+        || disc.has_valid || tax.has_valid) {
+        for b in 0..t.rows / Q1_BLOCK {
+            let from = b * Q1_BLOCK
+            if !q1_block(d, cols, from, mut slot, mut groups) {
+                q1_rows(d, cols, from, from + Q1_BLOCK, mut slot, mut groups)?
+            }
+        }
+        done = t.rows / Q1_BLOCK * Q1_BLOCK
+    }
+    q1_rows(d, cols, done, t.rows, mut slot, mut groups)?
     out.push_str("returnflag,linestatus,sum_qty,sum_base_price,sum_disc_price,sum_charge,avg_qty,avg_price,avg_disc,count_order\n")
     for key in 0..66049u64 {
         if slot[key] == 0 { continue }

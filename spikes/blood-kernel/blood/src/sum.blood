@@ -16,6 +16,14 @@ pub fn add(mut s: Sum, x: i64) {
     s.n = s.n + 1
 }
 
+/// `n` values whose sum `x` is already known to fit in i64.
+@inline(always)
+@overflow(wrap)
+pub fn add_block(mut s: Sum, x: i64, n: u64) {
+    add(mut s, x)
+    s.n = s.n + n - 1
+}
+
 /// Decimal text of the 128-bit value, by long division over 32-bit limbs.
 @overflow(wrap)
 pub fn push_i128(mut out: std.bytes.Bytes, s: Sum) {
