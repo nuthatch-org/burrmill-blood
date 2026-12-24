@@ -5,6 +5,7 @@ namespace bkernel;
 /// statistics rule out every row for Q6 or Q1 are skipped.
 const MAX_ROWS: u64 = 2_147_483_647
 const MAX_PAGE: u64 = 268_435_456
+const MAX_PAGE_VALUES: u64 = 67_108_864
 const MAX_BYTES: u64 = 17_179_869_184
 
 /// What a column is in the kernels' terms: BKC1 type 1 (int64), 2 (date), 3 (double),
@@ -290,7 +291,7 @@ fn read_chunk(d: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<
         let body = chunk[pos..pos + p.len]
         pos = pos + p.len
         if p.kind == 0 {
-            if p.values > left || p.values == 0 { fail bad("page value count is wrong") }
+            if p.values > left || p.values == 0 || p.values > MAX_PAGE_VALUES { fail bad("page value count is wrong") }
             decompress(body, c.codec, p.raw_len, mut s)?
             data_page(k, p, has_dict, mut to, mut out, mut s)?
             left = left - p.values
