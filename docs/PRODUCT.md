@@ -30,3 +30,12 @@ burrmill-blood explores a Blood implementation of burrmill's analytical query pa
 - Distributed execution, networking, or a server mode.
 - Full SQL coverage (joins beyond simple cases, window functions, subqueries) before M3 is verified.
 - Performance claims without committed receipts.
+
+## North star
+
+Prove burrmill-blood beats DuckDB with fair, apples-to-apples, reproducible benchmarks plus adversarial DuckDB differential parity:
+
+- Same dataset and same queries for every engine, cold and warm clearly labeled, zero cherry-picking.
+- Differential parity against DuckDB on non-happy-path cases (NULLs, empty and single-row batches, high-cardinality and skewed group keys, boundary int64/float64/NaN/overflow, string edge cases, malformed or corrupted inputs with clean errors and zero panics), backed by property/fuzz tests.
+- The benchmark output, README, and launch clip print the property/fuzz and DuckDB differential pass counts, leading with correctness parity.
+- Once verified, ship a fast-paced roughly 25-second side-by-side DuckDB vs burrmill-blood terminal clip showing speed and the parity pass count together.

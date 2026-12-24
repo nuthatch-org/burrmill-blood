@@ -29,3 +29,40 @@ Run every item before calling a change, milestone, or benchmark done. Attach the
 - [ ] Zero em dashes: `grep -rn $'\u2014' .` returns 0 matches.
 - [ ] Rust `nuthatch-org/burrmill` is unchanged.
 - [ ] Blood version is pinned and recorded.
+
+## North star: fair speed plus adversarial parity
+
+The goal is to prove burrmill-blood beats DuckDB with fair, apples-to-apples, reproducible benchmarks, plus adversarial DuckDB differential parity. Every benchmark must show both.
+
+### Adversarial DuckDB differential parity (mandatory)
+
+- [ ] No happy-path-only speed benchmarks ship.
+- [ ] burrmill-blood output matches DuckDB bit-for-bit and row-for-row on non-happy-path cases:
+  - [ ] NULLs (filter columns, aggregated columns, all-NULL columns, NULL group keys).
+  - [ ] Empty and single-row batches, and empty results after filtering.
+  - [ ] High-cardinality and skewed group keys.
+  - [ ] Boundary int64 and float64 values, -0.0, NaN, +/-Infinity, and overflow (matching DuckDB's error or promotion behavior).
+  - [ ] String edge cases (empty, long, non-ASCII / UTF-8, embedded separators, numeric-looking, NULL).
+  - [ ] Malformed or corrupted file or batch inputs fail with a clean error and nonzero exit, with zero panics or crashes.
+- [ ] A property/fuzz harness checks generated cases across these categories against DuckDB, with the seed recorded.
+
+### Counts shown everywhere
+
+- [ ] The benchmark output prints the DuckDB differential pass count and the property/fuzz pass count before the timing table.
+- [ ] The README prints the same pass counts.
+- [ ] The roughly 25-second launch terminal clip prints the same pass counts, leading with correctness parity, then speed.
+
+### Fair benchmark rules
+
+- [ ] Same dataset and same queries for every engine.
+- [ ] Cold and warm runs clearly labeled.
+- [ ] Zero cherry-picking: every query, dataset, and run that was measured is reported, including losses.
+- [ ] Thread counts, versions, host, and host load recorded.
+
+### Launch clip
+
+- [ ] A fast-paced roughly 25-second side-by-side DuckDB vs burrmill-blood terminal clip, showing speed and the parity pass count together, is published only after the checks above pass.
+
+## Blood toolchain blockers
+
+- [ ] If a Blood compiler or stdlib blocker is hit, it is documented with a minimal reproducer, the exact error, and the Blood version. `anomalyco/blood` currently locks external PRs to collaborators, so patching and using the fork `cargopete/blood` is approved for such blockers; the fork commit used is recorded.
