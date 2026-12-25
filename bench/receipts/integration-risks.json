@@ -1,0 +1,40 @@
+{
+ "crc": {
+  "with_crc": {
+   "refused": 600
+  },
+  "without_crc": {
+   "same_answer": 585,
+   "wrong_answer": 12,
+   "refused": 3
+  }
+ },
+ "truncation": {
+  "parquet threads=serial": {
+   "clean_error": 2254,
+   "ok": 1346
+  },
+  "parquet threads=1": {
+   "clean_error": 2241,
+   "ok": 1440
+  },
+  "parquet threads=8": {
+   "clean_error": 2035,
+   "ok": 2084
+  },
+  "bkc threads=serial": {
+   "clean_error": 1523,
+   "ok": 2036
+  },
+  "bkc threads=1": {
+   "clean_error": 1946,
+   "ok": 2573,
+   "signal_10": 1
+  },
+  "bkc threads=8": {
+   "clean_error": 2043,
+   "ok": 3058,
+   "signal_10": 2
+  }
+ }
+}

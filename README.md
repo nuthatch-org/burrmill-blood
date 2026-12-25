@@ -6,7 +6,7 @@ A parallel rewrite of [burrmill](https://github.com/nuthatch-org/burrmill), an a
 
 Beat DuckDB on Parquet with fair, apples-to-apples, reproducible benchmarks: same dataset, same queries, same input files, cold and warm clearly labeled, zero cherry-picking. Every speed claim must be backed by bit-for-bit, row-for-row differential parity against DuckDB, including adversarial non-happy-path cases.
 
-**Status: not beating DuckDB at SF10 yet.** M1 proved correctness parity. An active optimization sprint is working on LLVM IR and auto-vectorization, 8-thread morsel-driven execution, and a native Parquet scanner.
+**Status (measured on one Apple M5 Pro, SF10, warm, 8 threads, same Parquet files):** Q6 88 ms against DuckDB 2.0.1's 109, Q1 128 ms against 252. Against DuckDB's native table Blood loses Q6 (88 against 66), and over Parquet it loses Q6 cold. Not measured on x86_64. DuckDB differential 627/627, property/fuzz 10000/10000, from Parquet too; serial and 1, 4, 8 threads byte-identical. Details, every row and what isn't proven: [`docs/INTEGRATION_NOTES.md`](docs/INTEGRATION_NOTES.md). The M1 sections below are history.
 
 ## M1 correctness (measured)
 
@@ -40,8 +40,6 @@ On real data, Q6 (1 row) and Q1 (4 rows) match DuckDB over Parquet exactly on SF
 | burrmill (Rust) | 8 | 368 | 629 |
 
 **Fairness caveat:** in M1 the Blood kernel and the Rust twin read a raw columnar file converted ahead of time, while DuckDB and burrmill decode the Parquet files. The conversion is not in the timings. So these rows are not yet apples-to-apples on input. The Blood kernel alone was 9% to 37% slower than the same algorithm in Rust.
-
-**Active sprint: not beating DuckDB at SF10 yet.** Work in progress: LLVM IR and auto-vectorization, 8-thread morsel-driven execution, and a native Parquet scanner so Blood reads the exact same `.parquet` files as DuckDB.
 
 Full results, cold rows, SF1, memory, and the "What isn't proven" section: [`spikes/blood-kernel/BENCHMARK.md`](spikes/blood-kernel/BENCHMARK.md). Demo clip: [`spikes/blood-kernel/demo/blood-kernel-demo.mp4`](spikes/blood-kernel/demo/blood-kernel-demo.mp4) (24.6 s; versions and Q6 answers run live, parity and benchmark screens show recorded receipts and say so).
 

@@ -39,19 +39,15 @@ pub fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.
     }
 }
 
-/// A BKC1 file, or Parquet: a `.parquet` file or a directory of them.
-fn load(words: Vec<str>) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
-    let path: str = words[1].clone()
-    let parquet = path.ends_with(".parquet") || try {
+fn is_parquet(path: str) -> bool needs { std.sys.Fs } {
+    path.ends_with(".parquet") || try {
         std.sys.Fs.stat(path)?.kind == std.sys.FileKind.Dir
     } catch {
         std.sys.IoError { .. } => false,
     }
-    if !parquet {
-        let d = std.sys.Fs.read(path)?
-        let t = parse(d)?
-        return Loaded { d: move d, t: move t }
-    }
+}
+
+fn query_columns(words: Vec<str>) -> Vec<str> fails { Bad } {
     let names: Vec<str> = []
     if words[0] == "q6" {
         for n in ["l_shipdate", "l_discount", "l_quantity", "l_extendedprice"] { names.push(n.clone()) }
@@ -63,6 +59,18 @@ fn load(words: Vec<str>) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoE
     } else {
         fail bad("unknown query")
     }
+    names
+}
+
+/// A BKC1 file, or Parquet: a `.parquet` file or a directory of them.
+fn load(words: Vec<str>) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let path: str = words[1].clone()
+    if !is_parquet(path) {
+        let d = std.sys.Fs.read(path)?
+        let t = parse(d)?
+        return Loaded { d: move d, t: move t }
+    }
+    let names = query_columns(words)?
     load_parquet(path, words[0], names, words[0] == "q1")?
 }
 

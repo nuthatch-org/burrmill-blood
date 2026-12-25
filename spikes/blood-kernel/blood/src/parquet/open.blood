@@ -1,0 +1,90 @@
+namespace bkernel;
+
+// The file side of the Parquet reader. Positional reads, never a mapping: a file truncated by
+// another process gives a short read and a clean error instead of SIGBUS.
+
+fn read_exact(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    into.clear()
+    while into.view_of().len() < len {
+        let have = into.view_of().len()
+        if std.sys.Fs.read_at(fd, at + have, len - have, mut into)? == 0 { fail bad("truncated Parquet file") }
+    }
+}
+
+/// The Parquet files at `path`: itself, or the `.parquet` files in that directory, by name.
+fn parquet_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let files: Vec<str> = []
+    if path.ends_with(".parquet") {
+        files.push(path.clone())
+    } else {
+        for e in std.sys.Fs.list(path)? {
+            if e.name.ends_with(".parquet") {
+                let dir = path.clone()
+                let name = e.name.clone()
+                files.push("$dir/$name")
+            }
+        }
+        files.sort()
+    }
+    if files.len() == 0 { fail bad("no Parquet files") }
+    files
+}
+
+fn plan_one(mut plan: Plan, path: str, query: str, names: Vec<str>, char1: bool) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let n = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    if n >= 12 {
+        read_exact(fd, 0, 4, mut head)?
+        read_exact(fd, n - 8, 8, mut tail)?
+    }
+    let span = footer_span(n, head.view_of(), tail.view_of())?
+    let meta = std.bytes.Bytes.new()
+    read_exact(fd, span.at, span.len, mut meta)?
+    plan_file(mut plan, path, n, meta.view_of().to_vec(), query, names, char1)?
+}
+
+/// Reads every footer: the types, and the row groups that survive pruning.
+pub fn plan_parquet(path: str, query: str, names: Vec<str>, char1: bool) -> Plan needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let plan = Plan { files: [], kinds: [], rows: 0, picks: [] }
+    for f in parquet_files(path)? { plan_one(mut plan, f, query, names, char1)? }
+    plan
+}
+
+/// Loads `names` from every file into one table. Names in `char1` become one-byte string columns.
+pub fn load_parquet(path: str, query: str, names: Vec<str>, char1: bool) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let plan = plan_parquet(path, query, names, char1)?
+    let dests: Vec<Dest> = []
+    let size = layout(plan.kinds, plan.rows, mut dests)?
+    let out = std.Vec.zeroed_u8(size)
+    let texts: Vec<Vec<u8>> = []
+    let s = scratch()
+    let buf = std.bytes.Bytes.new()
+    // One column at a time, so a string column's bytes stay together.
+    for i in 0..names.len() {
+        s.text.clear()
+        for p in plan.picks {
+            let span = pick_span(plan, p, names, i)?
+            let fd = std.sys.Fs.open(plan.files[p.file].path, std.sys.OpenHow.Read)?
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            read_exact(fd, span.at, span.len, mut buf)?
+            decode_pick(plan, p, i, buf.view_of(), mut dests[i], mut out, mut s)?
+        }
+        if dests[i].row != plan.rows { fail bad("row counts disagree") }
+        let text: Vec<u8> = []
+        if plan.kinds[i].ty == 4 { text = std.mem.replace(mut s.text, []) }
+        texts.push(move text)
+    }
+    for i in 0..names.len() {
+        if plan.kinds[i].ty == 4 {
+            dests[i].data_at = out.len()
+            let n = texts[i].len()
+            out.resize_u8(dests[i].data_at + n, 0)
+            out.copy_from_slice(dests[i].data_at, texts[i].view_of(), 0, n)
+        }
+    }
+    let t = table_of(plan.kinds, dests, names, plan.rows)
+    Loaded { d: move out, t: move t }
+}

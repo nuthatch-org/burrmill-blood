@@ -50,30 +50,52 @@ fn q6_rows(d: [u8], ship: Col, disc: Col, qty: Col, price: Col, from: u64, to: u
     }
 }
 
-/// TPC-H Q6: the filtered sum of price times discount.
-pub fn q6(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
-    let ship = t.typed("l_shipdate", 2)?
-    let disc = t.typed("l_discount", 1)?
-    let qty = t.typed("l_quantity", 1)?
-    let price = t.typed("l_extendedprice", 1)?
-    let total = Sum {}
-    let done: u64 = 0
+@derive(Copy)
+pub struct Q6Cols { ship: Col, disc: Col, qty: Col, price: Col }
+
+pub fn q6_cols(t: Table) -> Q6Cols fails { Bad } {
+    Q6Cols {
+        ship: t.typed("l_shipdate", 2)?,
+        disc: t.typed("l_discount", 1)?,
+        qty: t.typed("l_quantity", 1)?,
+        price: t.typed("l_extendedprice", 1)?,
+    }
+}
+
+/// Adds rows `from..to` of Q6 into `total`.
+pub fn q6_range(d: [u8], c: Q6Cols, from: u64, to: u64, mut total: Sum) fails { Bad } {
+    let ship = c.ship
+    let disc = c.disc
+    let qty = c.qty
+    let price = c.price
+    let done = from
     if !(ship.has_valid || disc.has_valid || qty.has_valid || price.has_valid) {
-        for b in 0..t.rows / Q6_BLOCK {
-            let from = b * Q6_BLOCK
-            let part = q6_block(d, ship, disc, qty, price, from)
+        for b in 0..(to - from) / Q6_BLOCK {
+            let at = from + b * Q6_BLOCK
+            let part = q6_block(d, ship, disc, qty, price, at)
             if part.wild {
-                q6_rows(d, ship, disc, qty, price, from, from + Q6_BLOCK, mut total)?
+                q6_rows(d, ship, disc, qty, price, at, at + Q6_BLOCK, mut total)?
             } else {
                 add_block(mut total, part.sum, part.n)
             }
         }
-        done = t.rows / Q6_BLOCK * Q6_BLOCK
+        done = from + (to - from) / Q6_BLOCK * Q6_BLOCK
     }
-    q6_rows(d, ship, disc, qty, price, done, t.rows, mut total)?
+    q6_rows(d, ship, disc, qty, price, done, to, mut total)?
+}
+
+pub fn q6_print(total: Sum, mut out: std.bytes.Bytes) {
     out.push_str("revenue\n")
     push_sum(mut out, total)
     out.push_str("\n")
+}
+
+/// TPC-H Q6: the filtered sum of price times discount.
+pub fn q6(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
+    let c = q6_cols(t)?
+    let total = Sum {}
+    q6_range(d, c, 0, t.rows, mut total)?
+    q6_print(total, mut out)
 }
 
 @derive(Copy)
@@ -99,11 +121,11 @@ fn push_avg(mut out: std.bytes.Bytes, s: Sum, has_sum: bool) fails { Bad } {
 const Q1_BLOCK: u64 = 256
 
 @derive(Copy)
-struct Cols { ship: Col, flag: Col, status: Col, qty: Col, price: Col, disc: Col, tax: Col }
+pub struct Q1Cols { ship: Col, flag: Col, status: Col, qty: Col, price: Col, disc: Col, tax: Col }
 
 /// The slot's group for `key`, made on first sight.
 @inline(always)
-fn group_of(key: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> u64 {
+pub fn group_of(key: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> u64 {
     if slot[key] == 0 {
         groups.push(Group { key: key, qty: Sum {}, price: Sum {}, disc_price: Sum {}, charge: Sum {}, disc: Sum {} })
         slot[key] = groups.len().to_u32()
@@ -116,7 +138,7 @@ fn group_of(key: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> u64 {
 /// and |tax| under 2^10, no check in the row path can fire and 256 charges fit in i64.
 @inline(always)
 @overflow(wrap)
-fn q1_block(d: [u8], c: Cols, from: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> bool {
+fn q1_block(d: [u8], c: Q1Cols, from: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) -> bool {
     let ss = d[c.ship.data_at + from * 4..c.ship.data_at + from * 4 + Q1_BLOCK * 4]
     let fs = d[c.flag.data_at + from..c.flag.data_at + from + Q1_BLOCK]
     let ls = d[c.status.data_at + from..c.status.data_at + from + Q1_BLOCK]
@@ -160,7 +182,7 @@ fn q1_block(d: [u8], c: Cols, from: u64, mut slot: Vec<u32>, mut groups: Vec<Gro
 }
 
 /// Q1 one row at a time: NULLs, the tail, and any block the fast path gives up on.
-fn q1_rows(d: [u8], c: Cols, from: u64, to: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) fails { Bad } {
+fn q1_rows(d: [u8], c: Q1Cols, from: u64, to: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) fails { Bad } {
     let ship = c.ship
     let flag = c.flag
     let status = c.status
@@ -196,31 +218,51 @@ fn q1_rows(d: [u8], c: Cols, from: u64, to: u64, mut slot: Vec<u32>, mut groups:
     }
 }
 
-/// TPC-H Q1: grouped sums and averages. Groups live in a slot per (flag, status); 256 is NULL.
-pub fn q1(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
-    let ship = t.typed("l_shipdate", 2)?
-    let flag = t.typed("l_returnflag", 5)?
-    let status = t.typed("l_linestatus", 5)?
-    let qty = t.typed("l_quantity", 1)?
-    let price = t.typed("l_extendedprice", 1)?
-    let disc = t.typed("l_discount", 1)?
-    let tax = t.typed("l_tax", 1)?
+pub fn q1_cols(t: Table) -> Q1Cols fails { Bad } {
+    Q1Cols {
+        ship: t.typed("l_shipdate", 2)?,
+        flag: t.typed("l_returnflag", 5)?,
+        status: t.typed("l_linestatus", 5)?,
+        qty: t.typed("l_quantity", 1)?,
+        price: t.typed("l_extendedprice", 1)?,
+        disc: t.typed("l_discount", 1)?,
+        tax: t.typed("l_tax", 1)?,
+    }
+}
+
+/// One empty slot per (flag, status) pair; 256 is NULL.
+pub fn q1_slots() -> Vec<u32> {
     let slot: Vec<u32> = Vec.with_capacity(66049)
     for _ in 0..66049u64 { slot.push(0u32) }
-    let groups: Vec<Group> = Vec.with_capacity(8)
-    let cols = Cols { ship: ship, flag: flag, status: status, qty: qty, price: price, disc: disc, tax: tax }
-    let done: u64 = 0
-    if !(ship.has_valid || flag.has_valid || status.has_valid || qty.has_valid || price.has_valid
-        || disc.has_valid || tax.has_valid) {
-        for b in 0..t.rows / Q1_BLOCK {
-            let from = b * Q1_BLOCK
-            if !q1_block(d, cols, from, mut slot, mut groups) {
-                q1_rows(d, cols, from, from + Q1_BLOCK, mut slot, mut groups)?
+    slot
+}
+
+/// Adds rows `from..to` of Q1 into the groups.
+pub fn q1_range(d: [u8], c: Q1Cols, from: u64, to: u64, mut slot: Vec<u32>, mut groups: Vec<Group>) fails { Bad } {
+    let done = from
+    if !(c.ship.has_valid || c.flag.has_valid || c.status.has_valid || c.qty.has_valid || c.price.has_valid
+        || c.disc.has_valid || c.tax.has_valid) {
+        for b in 0..(to - from) / Q1_BLOCK {
+            let at = from + b * Q1_BLOCK
+            if !q1_block(d, c, at, mut slot, mut groups) {
+                q1_rows(d, c, at, at + Q1_BLOCK, mut slot, mut groups)?
             }
         }
-        done = t.rows / Q1_BLOCK * Q1_BLOCK
+        done = from + (to - from) / Q1_BLOCK * Q1_BLOCK
     }
-    q1_rows(d, cols, done, t.rows, mut slot, mut groups)?
+    q1_rows(d, c, done, to, mut slot, mut groups)?
+}
+
+/// TPC-H Q1: grouped sums and averages.
+pub fn q1(d: [u8], t: Table, mut out: std.bytes.Bytes) fails { Bad } {
+    let c = q1_cols(t)?
+    let slot = q1_slots()
+    let groups: Vec<Group> = Vec.with_capacity(8)
+    q1_range(d, c, 0, t.rows, mut slot, mut groups)?
+    q1_print(slot.view_of(), groups.view_of(), mut out)?
+}
+
+pub fn q1_print(slot: [u32], groups: [Group], mut out: std.bytes.Bytes) fails { Bad } {
     out.push_str("returnflag,linestatus,sum_qty,sum_base_price,sum_disc_price,sum_charge,avg_qty,avg_price,avg_disc,count_order\n")
     for key in 0..66049u64 {
         if slot[key] == 0 { continue }

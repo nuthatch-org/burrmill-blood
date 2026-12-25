@@ -1,5 +1,7 @@
 # LLVM IR and codegen notes: the Q6 and Q1 hot loops
 
+A record of its own change. File reading, threading, CRC checks and the current numbers are in `INTEGRATION_NOTES.md`.
+
 Host for every number here: Apple M5 Pro (arm64), macOS. The M1 spike was measured on an x86_64
 Linux host, so its milliseconds are not comparable with these. Before and after were both rebuilt
 and run here on the same inputs. Nothing was measured on x86_64 for this change.

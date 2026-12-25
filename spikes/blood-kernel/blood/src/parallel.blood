@@ -1,9 +1,13 @@
 namespace bkernel;
 
 // Morsel-driven execution behind `--threads N`. Without that flag nothing here runs.
-// The row loops repeat q.blood and agg.blood over a row range; a change there belongs here too.
+// Q6 and Q1 call the range kernels of q.blood; the grouped `agg` loop still repeats agg.blood.
+//
+// Parquet: one row group is one morsel, read with positional reads (no mapping) and decoded and
+// aggregated by the same worker. `--morsel` does not apply to it. `agg` decodes on one thread.
 
 const MORSEL_ROWS: u64 = 122880
+const REUSE_BYTES: u64 = 67_108_864
 const NO_ERROR: u64 = 0xffff_ffff_ffff_ffff
 
 /// Entry point for `main`: takes `--threads N` and `--morsel ROWS`, else defers to `run`.
@@ -53,6 +57,46 @@ fn run_parallel(args: Vec<str>, threads: u64, morsel: u64) needs { std.sys.Fs, s
     }
     if words.len() < 2 { fail bad("usage: burrmill-blood q6|q1 FILE, or agg FILE VALUE [KEY]") }
     let start = std.perf.now_ns()
+    let answer = if !is_parquet(words[1]) {
+        run_mapped(words, threads, morsel)?
+    } else if words[0] == "agg" {
+        let loaded_table = load(words)?
+        let at = std.perf.now_ns()
+        let out = std.bytes.Bytes.new()
+        if words.len() < 3 { fail bad("unknown query") }
+        let key = if words.len() > 3 { words[3].clone() } else { "" }
+        par_agg(loaded_table.d.view_of(), loaded_table.t, key, words[2], threads, morsel, mut out)?
+        Answer { loaded: at, allocs: 0, alloc_bytes: 0, out: move out }
+    } else {
+        try {
+            run_groups(words, threads)?
+        } catch {
+            // The one-thread path owns every error message, so damage and overflow read the same.
+            Bad.Msg { .. } => {
+                run(args)?
+                return
+            },
+            std.sys.IoError { .. } => {
+                run(args)?
+                return
+            },
+        }
+    }
+    let done = std.perf.now_ns()
+    std.sys.Stdio.write_out(answer.out.view_of())?
+    if timing {
+        let load_ns = answer.loaded - start
+        let kernel_ns = done - answer.loaded
+        let allocs = answer.allocs
+        let bytes = answer.alloc_bytes
+        std.sys.Stdio.eprintln("load_ns=$load_ns kernel_ns=$kernel_ns kernel_allocs=$allocs kernel_alloc_bytes=$bytes")
+    }
+}
+
+struct Answer { loaded: u64, allocs: u64, alloc_bytes: u64, out: std.bytes.Bytes }
+
+// BKC1 stays mapped, so a file truncated by another process mid-run still raises SIGBUS.
+fn run_mapped(words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
     let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(words[1]))?
     // Without read-ahead a cold mapping is demand-faulted page by page, far slower than read().
     try {
@@ -66,19 +110,95 @@ fn run_parallel(args: Vec<str>, threads: u64, morsel: u64) needs { std.sys.Fs, s
     } catch {
         std.os.Errno { .. } => { fail bad("cannot unmap the input") },
     }
-    let answer = result?
-    let done = std.perf.now_ns()
-    std.sys.Stdio.write_out(answer.out.view_of())?
-    if timing {
-        let load_ns = answer.loaded - start
-        let kernel_ns = done - answer.loaded
-        let allocs = answer.allocs
-        let bytes = answer.alloc_bytes
-        std.sys.Stdio.eprintln("load_ns=$load_ns kernel_ns=$kernel_ns kernel_allocs=$allocs kernel_alloc_bytes=$bytes")
+    result?
+}
+
+// Parquet: workers claim row groups; each keeps its own buffers and partial answer.
+
+struct GroupPart { failed: bool, total: Sum, slot: Vec<u32>, groups: Vec<Group> }
+
+struct Worker { buf: std.bytes.Bytes, out: Vec<u8>, dests: Vec<Dest>, s: Scratch }
+
+fn run_group(plan: Plan, p: Pick, q6_query: bool, names: Vec<str>, mut w: Worker, mut part: GroupPart) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let size = layout(plan.kinds, p.rows, mut w.dests)?
+    // A damaged footer can claim billions of rows: take those untouched from the OS, not memset.
+    if size > REUSE_BYTES {
+        w.out = std.Vec.zeroed_u8(size)
+    } else {
+        w.out.clear()
+        w.out.resize_u8(size, 0)
+    }
+    let fd = std.sys.Fs.open(plan.files[p.file].path, std.sys.OpenHow.Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    for i in 0..names.len() {
+        let span = pick_span(plan, p, names, i)?
+        read_exact(fd, span.at, span.len, mut w.buf)?
+        decode_pick(plan, p, i, w.buf.view_of(), mut w.dests[i], mut w.out, mut w.s)?
+    }
+    let t = table_of(plan.kinds, w.dests, names, p.rows)
+    if q6_query {
+        q6_range(w.out.view_of(), q6_cols(t)?, 0, p.rows, mut part.total)?
+    } else {
+        q1_range(w.out.view_of(), q1_cols(t)?, 0, p.rows, mut part.slot, mut part.groups)?
     }
 }
 
-struct Answer { loaded: u64, allocs: u64, alloc_bytes: u64, out: std.bytes.Bytes }
+fn run_groups(words: Vec<str>, threads: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    let names = query_columns(words)?
+    let q6_query = words[0] == "q6"
+    if !q6_query && words[0] != "q1" { fail bad("unknown query") }
+    let plan = plan_parquet(words[1], words[0], names, !q6_query)?
+    let dests: Vec<Dest> = []
+    let _ = layout(plan.kinds, plan.rows, mut dests)?
+    // Type checks happen even when no row group survives.
+    let empty = table_of(plan.kinds, dests, names, 0)
+    if q6_query { let _ = q6_cols(empty)? } else { let _ = q1_cols(empty)? }
+    let loaded = std.perf.now_ns()
+    let a0 = std.perf.heap_allocs()
+    let b0 = std.perf.heap_bytes()
+    let next = std.sync.Atomic.new(0u64)
+    let ids = worker_ids(threads)
+    let parts = std.tasks.par_map(ids, { _ =>
+        let w = Worker { buf: std.bytes.Bytes.new(), out: [], dests: [], s: scratch() }
+        let part = GroupPart { failed: false, total: Sum {}, slot: q1_slots(), groups: Vec.with_capacity(8) }
+        loop {
+            let m = next.fetch_add(1, std.sync.Ordering.Relaxed)
+            if m >= plan.picks.len() || part.failed { break }
+            try {
+                run_group(plan, plan.picks[m], q6_query, names, mut w, mut part)?
+            } catch {
+                Bad.Msg { .. } => { part.failed = true },
+                std.sys.IoError { .. } => { part.failed = true },
+            }
+        }
+        part
+    })
+    let total = Sum {}
+    let slot = q1_slots()
+    let groups: Vec<Group> = Vec.with_capacity(8)
+    for p in parts {
+        if p.failed { fail bad("a row group failed") }
+        merge_sum(mut total, p.total)
+        merge_groups(mut slot, mut groups, p.groups.view_of())
+    }
+    let out = std.bytes.Bytes.new()
+    if q6_query { q6_print(total, mut out) } else { q1_print(slot.view_of(), groups.view_of(), mut out)? }
+    let allocs = std.perf.heap_allocs() - a0
+    let alloc_bytes = std.perf.heap_bytes() - b0
+    Answer { loaded: loaded, allocs: allocs, alloc_bytes: alloc_bytes, out: move out }
+}
+
+fn merge_groups(mut slot: Vec<u32>, mut into: Vec<Group>, from: [Group]) {
+    for g in from {
+        let at = group_of(g.key, mut slot, mut into)
+        into[at].rows = into[at].rows + g.rows
+        merge_sum(mut into[at].qty, g.qty)
+        merge_sum(mut into[at].price, g.price)
+        merge_sum(mut into[at].disc_price, g.disc_price)
+        merge_sum(mut into[at].charge, g.charge)
+        merge_sum(mut into[at].disc, g.disc)
+    }
+}
 
 fn execute(d: [u8], words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.tasks.Tasks } fails { Bad } {
     let t = try {
@@ -221,22 +341,8 @@ fn morsel_end(rows: u64, from: u64, morsel: u64) -> u64 {
 
 struct Q6Part { failed_at: u64, why: str, total: Sum }
 
-fn q6_range(d: [u8], ship: Col, disc: Col, qty: Col, price: Col, from: u64, to: u64, mut total: Sum) fails { Bad } {
-    for i in from..to {
-        if !valid(d, ship, i) || !valid(d, disc, i) || !valid(d, qty, i) { continue }
-        let s = get_date(d, ship, i)
-        let dc = get_i64(d, disc, i)
-        if s >= 8766 && s < 9131 && dc >= 5 && dc <= 7 && get_i64(d, qty, i) < 2400 && valid(d, price, i) {
-            add(mut total, mul(get_i64(d, price, i), dc)?)
-        }
-    }
-}
-
 fn par_q6(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
-    let ship = t.typed("l_shipdate", 2)?
-    let disc = t.typed("l_discount", 1)?
-    let qty = t.typed("l_quantity", 1)?
-    let price = t.typed("l_extendedprice", 1)?
+    let c = q6_cols(t)?
     let next = std.sync.Atomic.new(0u64)
     let ids = worker_ids(threads)
     let parts = std.tasks.par_map(ids, { _ =>
@@ -246,7 +352,7 @@ fn par_q6(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes
             if m >= morsel_count(t.rows, morsel) { break }
             let from = m * morsel
             try {
-                q6_range(d, ship, disc, qty, price, from, morsel_end(t.rows, from, morsel), mut part.total)?
+                q6_range(d, c, from, morsel_end(t.rows, from, morsel), mut part.total)?
             } catch {
                 Bad.Msg { text } => {
                     part.failed_at = m
@@ -269,74 +375,23 @@ fn par_q6(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes
         merge_sum(mut total, p.total)
     }
     if failed_at != NO_ERROR { fail bad(why) }
-    out.push_str("revenue\n")
-    push_sum(mut out, total)
-    out.push_str("\n")
+    q6_print(total, mut out)
 }
-
-@derive(Copy)
-struct Q1Cols { ship: Col, flag: Col, status: Col, qty: Col, price: Col, disc: Col, tax: Col }
 
 struct Q1Part { failed_at: u64, why: str, slot: Vec<u32>, groups: Vec<Group> }
 
-fn empty_q1() -> Q1Part {
-    let slot: Vec<u32> = Vec.with_capacity(66049)
-    for _ in 0..66049u64 { slot.push(0u32) }
-    Q1Part { failed_at: NO_ERROR, why: "", slot: move slot, groups: Vec.with_capacity(8) }
-}
-
-fn group_of(mut p: Q1Part, key: u64) -> u64 {
-    if p.slot[key] == 0 {
-        p.groups.push(Group { key: key, qty: Sum {}, price: Sum {}, disc_price: Sum {}, charge: Sum {}, disc: Sum {} })
-        p.slot[key] = p.groups.len().to_u32()
-    }
-    p.slot[key].to_u64() - 1
-}
-
-fn q1_range(d: [u8], c: Q1Cols, from: u64, to: u64, mut part: Q1Part) fails { Bad } {
-    for i in from..to {
-        if !valid(d, c.ship, i) || get_date(d, c.ship, i) > 10471 { continue }
-        let f: u64 = if valid(d, c.flag, i) { d[c.flag.data_at + i].to_u64() } else { 256 }
-        let s: u64 = if valid(d, c.status, i) { d[c.status.data_at + i].to_u64() } else { 256 }
-        let g = group_of(mut part, f * 257 + s)
-        part.groups[g].rows = part.groups[g].rows + 1
-        let q = valid(d, c.qty, i)
-        let p = valid(d, c.price, i)
-        let dv = valid(d, c.disc, i)
-        let tv = valid(d, c.tax, i)
-        if q { add(mut part.groups[g].qty, get_i64(d, c.qty, i)) }
-        if p { add(mut part.groups[g].price, get_i64(d, c.price, i)) }
-        if dv { add(mut part.groups[g].disc, get_i64(d, c.disc, i)) }
-        if p && dv {
-            let dp = mul(get_i64(d, c.price, i), less(100, get_i64(d, c.disc, i))?)?
-            add(mut part.groups[g].disc_price, dp)
-            if tv {
-                add(mut part.groups[g].charge, mul(dp, more(100, get_i64(d, c.tax, i))?)?)
-            }
-        }
-    }
-}
-
 fn par_q1(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
-    let c = Q1Cols {
-        ship: t.typed("l_shipdate", 2)?,
-        flag: t.typed("l_returnflag", 5)?,
-        status: t.typed("l_linestatus", 5)?,
-        qty: t.typed("l_quantity", 1)?,
-        price: t.typed("l_extendedprice", 1)?,
-        disc: t.typed("l_discount", 1)?,
-        tax: t.typed("l_tax", 1)?,
-    }
+    let c = q1_cols(t)?
     let next = std.sync.Atomic.new(0u64)
     let ids = worker_ids(threads)
     let parts = std.tasks.par_map(ids, { _ =>
-        let part = empty_q1()
+        let part = Q1Part { failed_at: NO_ERROR, why: "", slot: q1_slots(), groups: Vec.with_capacity(8) }
         loop {
             let m = next.fetch_add(1, std.sync.Ordering.Relaxed)
             if m >= morsel_count(t.rows, morsel) { break }
             let from = m * morsel
             try {
-                q1_range(d, c, from, morsel_end(t.rows, from, morsel), mut part)?
+                q1_range(d, c, from, morsel_end(t.rows, from, morsel), mut part.slot, mut part.groups)?
             } catch {
                 Bad.Msg { text } => {
                     part.failed_at = m
@@ -347,48 +402,19 @@ fn par_q1(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes
         }
         part
     })
-    let all = empty_q1()
+    let failed_at = NO_ERROR
+    let why = ""
+    let slot = q1_slots()
+    let groups: Vec<Group> = Vec.with_capacity(8)
     for p in parts {
-        if p.failed_at < all.failed_at {
-            all.failed_at = p.failed_at
-            all.why = p.why.clone()
+        if p.failed_at < failed_at {
+            failed_at = p.failed_at
+            why = p.why.clone()
         }
-        for g in p.groups {
-            let at = group_of(mut all, g.key)
-            all.groups[at].rows = all.groups[at].rows + g.rows
-            merge_sum(mut all.groups[at].qty, g.qty)
-            merge_sum(mut all.groups[at].price, g.price)
-            merge_sum(mut all.groups[at].disc_price, g.disc_price)
-            merge_sum(mut all.groups[at].charge, g.charge)
-            merge_sum(mut all.groups[at].disc, g.disc)
-        }
+        merge_groups(mut slot, mut groups, p.groups.view_of())
     }
-    if all.failed_at != NO_ERROR { fail bad(all.why) }
-    out.push_str("returnflag,linestatus,sum_qty,sum_base_price,sum_disc_price,sum_charge,avg_qty,avg_price,avg_disc,count_order\n")
-    for key in 0..66049u64 {
-        if all.slot[key] == 0 { continue }
-        let g = all.groups[all.slot[key].to_u64() - 1]
-        push_key(mut out, key / 257)
-        out.push_str(",")
-        push_key(mut out, key % 257)
-        out.push_str(",")
-        push_sum(mut out, g.qty)
-        out.push_str(",")
-        push_sum(mut out, g.price)
-        out.push_str(",")
-        push_sum(mut out, g.disc_price)
-        out.push_str(",")
-        push_sum(mut out, g.charge)
-        out.push_str(",")
-        push_avg(mut out, g.qty, true)?
-        out.push_str(",")
-        push_avg(mut out, g.price, true)?
-        out.push_str(",")
-        push_avg(mut out, g.disc, false)?
-        out.push_str(",")
-        out.push_u64(g.rows)
-        out.push_str("\n")
-    }
+    if failed_at != NO_ERROR { fail bad(why) }
+    q1_print(slot.view_of(), groups.view_of(), mut out)?
 }
 
 // Grouped integer aggregates: a hash table per worker, merged, then put back in first-row order.
