@@ -121,3 +121,55 @@ pub fn agg(d: [u8], t: Table, key: str, val: str, mut out: std.bytes.Bytes) fail
     out.push_str("rows,n,sum,min,max\n")
     for a in groups { push_row(d, k, grouped, v, a, mut out) }
 }
+
+// The morsel path's pieces: one hash table per worker, merged, then put back in first-row order.
+
+struct AggPart { index: Map<Vec<u8>, u64>, groups: Vec<Agg>, null_at: u64 }
+
+fn empty_agg() -> AggPart { AggPart { index: Map.new(), groups: [], null_at: 0 } }
+
+fn null_group(mut p: AggPart, row: u64) -> u64 {
+    if p.null_at == 0 {
+        p.groups.push(Agg { key_row: row, key_null: true, sum: Sum {} })
+        p.null_at = p.groups.len()
+    }
+    p.null_at - 1
+}
+
+fn key_group(d: [u8], k: Col, mut p: AggPart, row: u64) -> u64 {
+    let from = key_start(d, k, row)
+    let to = key_end(d, k, row)
+    try {
+        p.index.get(d[from..to].to_vec())?
+    } catch {
+        NotFound { .. } => {
+            p.index.insert(d[from..to].to_vec(), p.groups.len())
+            p.groups.push(Agg { key_row: row, sum: Sum {} })
+            p.groups.len() - 1
+        },
+    }
+}
+
+fn agg_range(d: [u8], k: Col, grouped: bool, v: Col, from: u64, to: u64, mut p: AggPart) {
+    for i in from..to {
+        let g: u64 = 0
+        if grouped {
+            g = if valid(d, k, i) { key_group(d, k, mut p, i) } else { null_group(mut p, i) }
+        }
+        update(d, v, i, mut p.groups[g])
+    }
+}
+
+fn merge_agg(mut a: Agg, b: Agg) {
+    if b.sum.n > 0 {
+        if a.sum.n == 0 || b.imin < a.imin { a.imin = b.imin }
+        if a.sum.n == 0 || b.imax > a.imax { a.imax = b.imax }
+    }
+    a.rows = a.rows + b.rows
+    merge_sum(mut a.sum, b.sum)
+    if b.key_row < a.key_row { a.key_row = b.key_row }
+}
+
+fn by_first_row(a: Agg, b: Agg) -> std.Ordering {
+    if a.key_row < b.key_row { std.Ordering.Less } else if a.key_row > b.key_row { std.Ordering.Greater } else { std.Ordering.Equal }
+}

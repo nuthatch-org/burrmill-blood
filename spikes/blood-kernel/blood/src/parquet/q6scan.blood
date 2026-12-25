@@ -1,0 +1,164 @@
+namespace bkernel;
+
+// Q6 straight from column chunks, without building the columns: each column narrows a list of
+// surviving rows, so only survivors are looked up in the columns after it. Every page still gets
+// the checks of `read_chunk` and `data_page`, so this refuses whatever the full decode refuses.
+
+/// A footer can claim billions of rows; past this the full decode handles the group.
+const MAX_SCAN_ROWS: u64 = 16_777_216
+
+/// Surviving row numbers in order, their discounts, and the flags of the date dictionary.
+struct Sel { rows: Vec<u32>, val: Vec<u64>, pass: Vec<u8>, len: u64, read: u64, kept: u64 }
+
+fn selection() -> Sel { Sel { rows: [], val: [], pass: [], len: 0, read: 0, kept: 0 } }
+
+@inline(always)
+fn plain_at(page: [u8], pos: u64, w: u64, i: u64) -> u64 {
+    if w == 4 {
+        std.bytes.load_u32_le(page, pos + i * 4).to_i32().to_i64().to_u64()
+    } else {
+        std.bytes.load_u64_le(page, pos + i * 8)
+    }
+}
+
+@inline(always)
+fn in_1994(day: u64) -> bool {
+    let d = day.to_u32().to_i32()
+    d >= 8766 && d < 9131
+}
+
+/// The value of page row `i`, from the dictionary or the page itself.
+@inline(always)
+fn value_at(page: [u8], index: [u32], nums: [u64], dictionary: bool, pos: u64, w: u64, i: u64) -> u64 {
+    if dictionary { nums[index[i].to_u64()] } else { plain_at(page, pos, w, i) }
+}
+
+/// Column `col` of Q6 over the page whose first row is `base`: 0 date, 1 discount, 2 quantity,
+/// 3 price.
+fn scan_page(col: u64, dictionary: bool, pos: u64, w: u64, base: u64, n: u64, s: Scratch, mut sel: Sel, mut total: Sum) fails { Bad } {
+    let page = s.page.view_of()
+    let index = s.index.view_of()
+    let nums = s.dict_nums.view_of()
+    let end = base + n
+    if col == 0 {
+        let k = sel.kept
+        if dictionary {
+            let pass = sel.pass.view_of()
+            for i in 0..n {
+                sel.rows[k] = (base + i).to_u32()
+                k = k + pass[index[i].to_u64()].to_u64()
+            }
+        } else {
+            for i in 0..n {
+                sel.rows[k] = (base + i).to_u32()
+                k = k + (if in_1994(plain_at(page, pos, w, i)) { 1u64 } else { 0u64 })
+            }
+        }
+        sel.kept = k
+        return
+    }
+    let j = sel.read
+    let k = sel.kept
+    while j < sel.len {
+        let row = sel.rows[j].to_u64()
+        if row >= end { break }
+        let v = value_at(page, index, nums, dictionary, pos, w, row - base)
+        if col == 1 {
+            sel.rows[k] = row.to_u32()
+            sel.val[k] = v
+            k = k + (if v.wrapping_sub(5) <= 2 { 1u64 } else { 0u64 })
+        } else if col == 2 {
+            sel.rows[k] = row.to_u32()
+            sel.val[k] = sel.val[j]
+            k = k + (if v.to_i64() < 2400 { 1u64 } else { 0u64 })
+        } else {
+            add(mut total, mul(v.to_i64(), sel.val[j].to_i64())?)
+        }
+        j = j + 1
+    }
+    sel.read = j
+    sel.kept = k
+}
+
+/// One column chunk of `rows` rows. False if it holds a NULL, which only the full decode handles.
+fn scan_chunk(chunk: [u8], c: Chunk, k: Kind, col: u64, rows: u64, mut s: Scratch, mut sel: Sel, mut total: Sum) -> bool fails { Bad } {
+    let pos: u64 = 0
+    let base: u64 = 0
+    let has_dict = false
+    sel.read = 0
+    sel.kept = 0
+    let w: u64 = if k.physical == PT_INT32 { 4 } else { 8 }
+    while base < rows {
+        let p = parse_page(chunk, mut pos)?
+        if p.len > chunk.len() - pos { fail bad("truncated page") }
+        let body = chunk[pos..pos + p.len]
+        pos = pos + p.len
+        if p.has_crc && std.hash.crc32(body) != p.crc { fail bad("page checksum mismatch") }
+        if p.kind == 2 {
+            decompress(body, c.codec, p.raw_len, mut s)?
+            load_dict(k, p, mut s)?
+            has_dict = true
+            if col == 0 {
+                sel.pass.clear()
+                for v in s.dict_nums { sel.pass.push(if in_1994(v) { 1u8 } else { 0u8 }) }
+            }
+            continue
+        }
+        if p.kind != 0 { fail bad("unsupported page type") }
+        let n = p.values
+        if n > rows - base || n == 0 || n > MAX_PAGE_VALUES { fail bad("page value count is wrong") }
+        decompress(body, c.codec, p.raw_len, mut s)?
+        let end = p.raw_len
+        let at: u64 = 0
+        if k.optional {
+            if p.def_encoding != 3 { fail bad("unsupported definition level encoding") }
+            if 4 > end { fail bad("truncated page") }
+            let l = std.bytes.load_u32_le(s.page.view_of(), 0).to_u64()
+            if l > end - 4 { fail bad("truncated page") }
+            at = 4
+            if s.levels.len() < n { s.levels = std.Vec.filled(n, 0u32) }
+            let _ = hybrid(s.page.view_of(), mut at, 4 + l, 1, n, mut s.levels)?
+            at = 4 + l
+            let present: u64 = 0
+            for i in 0..n { present = present + s.levels[i].to_u64() }
+            if present != n { return false }
+        }
+        let dictionary = p.encoding == 8 || p.encoding == 2
+        if dictionary {
+            if !has_dict { fail bad("dictionary page is missing") }
+            if at >= end { fail bad("truncated page") }
+            let bits = s.page[at].to_u64()
+            at = at + 1
+            if s.index.len() < n { s.index = std.Vec.filled(n, 0u32) }
+            let top = hybrid(s.page.view_of(), mut at, end, bits, n, mut s.index)?
+            if top.to_u64() >= s.dict_nums.len() { fail bad("dictionary index out of range") }
+        } else if p.encoding != 0 {
+            fail bad("unsupported page encoding")
+        } else if n * w > end - at {
+            fail bad("truncated page")
+        }
+        scan_page(col, dictionary, at, w, base, n, s, mut sel, mut total)?
+        base = base + n
+    }
+    sel.len = sel.kept
+    true
+}
+
+fn can_scan(plan: Plan, p: Pick) -> bool { p.rows <= MAX_SCAN_ROWS }
+
+fn start_scan(mut sel: Sel, rows: u64) {
+    if sel.rows.len() < rows {
+        sel.rows = std.Vec.filled(rows, 0u32)
+        sel.val = std.Vec.filled(rows, 0u64)
+    }
+    sel.len = 0
+}
+
+/// Column `i` (0 to 3, in Q6 order) of a picked row group. False asks for the full decode.
+pub fn scan_pick(plan: Plan, p: Pick, i: u64, chunk: [u8], mut s: Scratch, mut sel: Sel, mut total: Sum) -> bool fails { Bad } {
+    let info = plan.files[p.file]
+    let k = info.kinds[i]
+    let c = info.meta.groups[p.group].chunks[k.leaf]
+    if p.rows == 0 { return true }
+    scan_chunk(chunk, c, k, i, p.rows, mut s, mut sel, mut total)?
+}

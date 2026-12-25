@@ -300,3 +300,15 @@ fn more(a: i64, b: i64) -> i64 fails { Bad } {
     if b > 1_000_000_000_000_000_000 { fail bad("overflow in DECIMAL addition") }
     a + b
 }
+
+fn merge_groups(mut slot: Vec<u32>, mut into: Vec<Group>, from: [Group]) {
+    for g in from {
+        let at = group_of(g.key, mut slot, mut into)
+        into[at].rows = into[at].rows + g.rows
+        merge_sum(mut into[at].qty, g.qty)
+        merge_sum(mut into[at].price, g.price)
+        merge_sum(mut into[at].disc_price, g.disc_price)
+        merge_sum(mut into[at].charge, g.charge)
+        merge_sum(mut into[at].disc, g.disc)
+    }
+}
