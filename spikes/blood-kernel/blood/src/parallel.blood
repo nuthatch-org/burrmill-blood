@@ -98,7 +98,9 @@ struct Answer { loaded: u64, allocs: u64, alloc_bytes: u64, out: std.bytes.Bytes
 
 // Read, not mapped: a file truncated by another process mid-run is a clean error, not SIGBUS.
 fn run_bkc(words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
-    let d = std.sys.Fs.read(words[1])?
+    // Sized up front: growing the buffer past 2 GiB doubles peak memory.
+    let d = std.bytes.Bytes.with_capacity(std.sys.Fs.stat(words[1])?.len + 65_536)
+    std.sys.Fs.read_into(words[1], mut d)?
     execute(d.view_of(), words, threads, morsel)?
 }
 
