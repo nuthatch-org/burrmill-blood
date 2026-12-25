@@ -1,6 +1,7 @@
 namespace bkernel;
 
-/// Footer and page header structures. Byte ranges are positions in the whole file.
+/// Footer and page header structures. Footer byte ranges are positions in the footer alone, so
+/// the file never has to be held whole.
 const PT_BOOL: u64 = 0
 const PT_INT32: u64 = 1
 const PT_INT64: u64 = 2
@@ -175,7 +176,7 @@ fn parse_logical(d: [u8], mut pos: u64, mut e: Elem, depth: u64) fails { Bad } {
     }
 }
 
-fn parse_elem(d: [u8], mut pos: u64, base: u64) -> Elem fails { Bad } {
+fn parse_elem(d: [u8], mut pos: u64) -> Elem fails { Bad } {
     let e = Elem {}
     let id: u64 = 0
     let ty: u8 = 0
@@ -188,7 +189,7 @@ fn parse_elem(d: [u8], mut pos: u64, base: u64) -> Elem fails { Bad } {
             e.repetition = th_nat(d, mut pos, ty)?
         } else if id == 4 {
             let len: u64 = 0
-            e.name_at = th_binary(d, mut pos, ty, mut len)? + base
+            e.name_at = th_binary(d, mut pos, ty, mut len)?
             e.name_len = len
         } else if id == 5 {
             e.children = th_nat(d, mut pos, ty)?
@@ -207,16 +208,18 @@ fn parse_elem(d: [u8], mut pos: u64, base: u64) -> Elem fails { Bad } {
     e
 }
 
-pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
-    let n = d.len()
-    if n < 12 { fail bad("truncated Parquet file") }
-    if std.bytes.load_u32_le(d, 0) != 0x3152_4150 || std.bytes.load_u32_le(d, n - 4) != 0x3152_4150 {
+/// The footer's length, from a file of `n` bytes, its first 4 and its last 8.
+pub fn footer_len(n: u64, head: [u8], tail: [u8]) -> u64 fails { Bad } {
+    if n < 12 || head.len() != 4 || tail.len() != 8 { fail bad("truncated Parquet file") }
+    if std.bytes.load_u32_le(head, 0) != 0x3152_4150 || std.bytes.load_u32_le(tail, 4) != 0x3152_4150 {
         fail bad("bad Parquet magic")
     }
-    let len = std.bytes.load_u32_le(d, n - 8).to_u64()
+    let len = std.bytes.load_u32_le(tail, 0).to_u64()
     if len == 0 || len > n - 12 { fail bad("bad Parquet metadata length") }
-    let f = d[n - 8 - len..n - 8]
-    let base = n - 8 - len
+    len
+}
+
+pub fn parse_footer(f: [u8]) -> FileMeta fails { Bad } {
     let pos: u64 = 0
     let schema: Vec<Elem> = []
     let groups: Vec<RowGroup> = []
@@ -228,7 +231,7 @@ pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
             let ety: u8 = 0
             let count = th_list(f, mut pos, ty, mut ety)?
             if ety != T_STRUCT { fail corrupt() }
-            for _ in 0..count { schema.push(parse_elem(f, mut pos, base)?) }
+            for _ in 0..count { schema.push(parse_elem(f, mut pos)?) }
         } else if id == 3 {
             rows = th_nat(f, mut pos, ty)?
         } else if id == 4 {
@@ -236,13 +239,7 @@ pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
             let count = th_list(f, mut pos, ty, mut ety)?
             if ety != T_STRUCT { fail corrupt() }
             for _ in 0..count {
-                let g = parse_group(f, mut pos)?
-                for i in 0..g.chunks.len() {
-                    g.chunks[i].name_at = g.chunks[i].name_at + base
-                    g.chunks[i].min_at = g.chunks[i].min_at + base
-                    g.chunks[i].max_at = g.chunks[i].max_at + base
-                }
-                groups.push(move g)
+                groups.push(parse_group(f, mut pos)?)
             }
         } else if id == 8 {
             fail bad("encrypted Parquet is not supported")

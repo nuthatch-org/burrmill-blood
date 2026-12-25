@@ -23,6 +23,17 @@ fn put_wide(mut out: std.bytes.Bytes, w: Wide, scale: u64) {
         lo = (lo ^ 0xffff_ffff_ffff_ffff) + 1
         hi = (hi ^ 0xffff_ffff_ffff_ffff) + (if lo == 0 { 1u64 } else { 0u64 })
     }
+    // Nearly every value fits one word, and then needs no buffers.
+    if hi == 0 && scale <= 19 {
+        let unit: u64 = 1
+        for _ in 0..scale { unit = unit * 10 }
+        out.push_u64(lo / unit)
+        if scale > 0 {
+            out.push_byte('.')
+            put_padded(mut out, lo % unit, scale)
+        }
+        return
+    }
     let limbs: Vec<u64> = [hi >> 32, hi & 0xffff_ffff, lo >> 32, lo & 0xffff_ffff]
     let digits: Vec<u8> = []
     loop {
