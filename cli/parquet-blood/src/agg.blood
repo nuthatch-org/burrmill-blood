@@ -1,0 +1,167 @@
+namespace bkernel;
+
+const A_COUNT: u8 = 1
+const A_SUM: u8 = 2
+const A_MIN: u8 = 3
+const A_MAX: u8 = 4
+/// `col` of `count(*)`.
+const STAR: u64 = 999_999
+
+@derive(Copy)
+pub struct Agg { op: u8 = 0, col: u64 = 999_999 }
+
+pub struct State { count: u64, isum: Wide, fsum: f64, num: u64, text: Vec<u8> }
+
+/// Groups in first-seen order. A key is the group value's own rendering.
+pub struct Groups { index: Map<str, u64>, keys: Vec<str>, states: Vec<State> }
+
+fn push_states(mut g: Groups, n: u64) {
+    for _ in 0..n { g.states.push(State { count: 0, isum: Wide {}, fsum: 0.0, num: 0, text: [] }) }
+}
+
+pub fn new_groups(grouped: bool, naggs: u64) -> Groups {
+    let g = Groups { index: Map.new(), keys: [], states: [] }
+    // Without GROUP BY there is one row even over no input.
+    if !grouped {
+        g.keys.push("")
+        push_states(mut g, naggs)
+    }
+    g
+}
+
+pub fn check_aggs(fields: Vec<Field>, aggs: Vec<Agg>) fails { Bad } {
+    for i in 0..aggs.len() {
+        let a = aggs[i]
+        if a.col == STAR { continue }
+        let k = fields[a.col].kind
+        if k == K_NONE { fail bad("column ${fields[a.col].name} has an unsupported type") }
+        if a.op == A_SUM && !(k == K_INT || k == K_UINT || k == K_F32 || k == K_F64 || k == K_DEC) {
+            fail bad("cannot sum column ${fields[a.col].name}")
+        }
+    }
+}
+
+/// Group keys follow DuckDB: -0.0 joins 0.0 and every NaN is one group.
+fn key_of(f: Field, c: Column, row: u64, raw: bool) -> str fails { Bad } {
+    let out = std.bytes.Bytes.new()
+    if c.valid[row] != 0 && (f.kind == K_F32 || f.kind == K_F64) {
+        let x = float_of(f.kind, c.nums[row])
+        let narrow = f.kind == K_F32
+        let bits = c.nums[row]
+        if x == 0.0 { bits = 0 }
+        if x != x { bits = if narrow { 0x7fc0_0000u64 } else { 0x7ff8_0000_0000_0000u64 } }
+        put_float(mut out, bits, narrow, raw)
+    } else {
+        put_cell(mut out, f, c, row, raw)
+    }
+    utf8(out.view_of())?
+}
+
+fn step(mut s: State, f: Field, a: Agg, c: Column, row: u64) {
+    if c.valid[row] == 0 { return }
+    let k = f.kind
+    if a.op == A_SUM {
+        if k == K_F32 || k == K_F64 {
+            // DuckDB's running sum starts from the first value, so a lone -0.0 keeps its sign.
+            s.fsum = if s.count == 0 { 0.0 + float_of(k, c.nums[row]) } else { s.fsum + float_of(k, c.nums[row]) }
+        } else {
+            wide_add(mut s.isum, c.nums[row], k != K_UINT)
+        }
+    } else if a.op == A_MIN || a.op == A_MAX {
+        let text = is_text(k)
+        let take = s.count == 0
+        if !take {
+            let order = if text {
+                value_cmp(k, 0, span(c, row), 0, s.text.view_of())
+            } else {
+                value_cmp(k, c.nums[row], s.text.view_of(), s.num, s.text.view_of())
+            }
+            // Among equals (0.0 and -0.0) DuckDB keeps the last.
+            take = if a.op == A_MIN { order <= 0 } else { order >= 0 }
+        }
+        if take {
+            if text {
+                let v = span(c, row)
+                s.text.clear()
+                for i in 0..v.len() { s.text.push(v[i]) }
+            } else {
+                s.num = c.nums[row]
+            }
+        }
+    }
+    s.count = s.count + 1
+}
+
+pub fn accumulate(fields: Vec<Field>, cols: Vec<Column>, rows: u64, preds: Vec<Pred>, key: u64, aggs: Vec<Agg>, raw: bool, mut g: Groups) fails { Bad } {
+    let n = aggs.len()
+    for row in 0..rows {
+        if !selected(fields, cols, row, preds) { continue }
+        let at: u64 = 0
+        if key != STAR {
+            let k = key_of(fields[key], cols[key], row, raw)?
+            if g.index.lookup(k.clone()) is .Some(found) {
+                at = found
+            } else {
+                at = g.keys.len()
+                g.index.insert(move k, at)
+                // The group shows its first row's value: -0.0 stays -0.0.
+                let shown = std.bytes.Bytes.new()
+                put_cell(mut shown, fields[key], cols[key], row, raw)
+                g.keys.push(utf8(shown.view_of())?)
+                push_states(mut g, n)
+            }
+        }
+        for j in 0..n {
+            let a = aggs[j]
+            if a.col == STAR {
+                g.states[at * n + j].count = g.states[at * n + j].count + 1
+            } else {
+                step(mut g.states[at * n + j], fields[a.col], a, cols[a.col], row)
+            }
+        }
+    }
+}
+
+fn agg_name(fields: Vec<Field>, a: Agg) -> str {
+    if a.col == STAR { return "count" }
+    let op = if a.op == A_COUNT { "count" } else if a.op == A_SUM { "sum" } else if a.op == A_MIN { "min" } else { "max" }
+    let name = fields[a.col].name.clone()
+    "${op}_$name"
+}
+
+pub fn emit_groups(fields: Vec<Field>, key: u64, aggs: Vec<Agg>, g: Groups, raw: bool, mut out: std.bytes.Bytes) {
+    let n = aggs.len()
+    for at in 0..g.keys.len() {
+        out.push_byte('{')
+        if key != STAR {
+            put_name(mut out, fields[key].name)
+            out.push_byte(':')
+            out.push_str(g.keys[at])
+            if n > 0 { out.push_byte(',') }
+        }
+        for j in 0..n {
+            if j > 0 { out.push_byte(',') }
+            let a = aggs[j]
+            put_name(mut out, agg_name(fields, a))
+            out.push_byte(':')
+            let count = g.states[at * n + j].count
+            if a.op == A_COUNT {
+                out.push_u64(count)
+            } else if count == 0 {
+                out.push_str("null")
+            } else if a.op == A_SUM {
+                let f = fields[a.col]
+                if f.kind == K_F32 || f.kind == K_F64 {
+                    put_float(mut out, g.states[at * n + j].fsum.to_bits(), false, raw)
+                } else {
+                    out.push_byte(34)
+                    put_wide(mut out, g.states[at * n + j].isum, f.scale)
+                    out.push_byte(34)
+                }
+            } else {
+                put_value(mut out, fields[a.col], g.states[at * n + j].num, g.states[at * n + j].text.view_of(), raw)
+            }
+        }
+        out.push_str("}\n")
+    }
+}

@@ -1,0 +1,90 @@
+namespace bkernel;
+
+const K_BOOL: u8 = 1
+const K_INT: u8 = 2
+const K_UINT: u8 = 3
+const K_F32: u8 = 4
+const K_F64: u8 = 5
+const K_STR: u8 = 6
+const K_BIN: u8 = 7
+const K_DATE: u8 = 8
+const K_TS: u8 = 9
+const K_DEC: u8 = 10
+const K_NONE: u8 = 0
+
+/// One flat column of the schema. `kind` is `K_NONE` for a type that can be inspected but not read.
+pub struct Field { name: str, kind: u8, physical: u64, type_len: u64, scale: u64, unit: u64, optional: bool }
+
+/// Decoded values. Fixed width kinds use `nums` (one word per row, 0 for NULL), strings and
+/// binary use `bytes` cut at `ends`.
+pub struct Column { valid: Vec<u8>, nums: Vec<u64>, bytes: Vec<u8>, ends: Vec<u64> }
+
+pub fn new_column() -> Column { Column { valid: [], nums: [], bytes: [], ends: [] } }
+
+fn is_text(kind: u8) -> bool { kind == K_STR || kind == K_BIN }
+
+fn span(c: Column, row: u64) -> [u8] {
+    let from: u64 = if row == 0 { 0 } else { c.ends[row - 1] }
+    c.bytes.view_of()[from..c.ends[row]]
+}
+
+fn classify(e: Elem) -> u8 {
+    let c = e.converted
+    let l = e.logical
+    if c == 5 || l == 5 {
+        let fits = e.scale <= 18 && e.precision <= 18
+        let physical = e.ty == PT_INT32 || e.ty == PT_INT64 || e.ty == PT_BYTES || (e.ty == PT_FIXED && e.type_len >= 1 && e.type_len <= 8)
+        return if fits && physical { K_DEC } else { K_NONE }
+    }
+    if e.ty == PT_BOOL { return K_BOOL }
+    if e.ty == PT_INT32 {
+        if c == 6 || l == 6 { return K_DATE }
+        if (c >= 11 && c <= 13) || (l == 10 && !e.signed) { return K_UINT }
+        if c == NONE && (l == 0 || l == 10) { return K_INT }
+        if c >= 15 && c <= 17 { return K_INT }
+        return K_NONE
+    }
+    if e.ty == PT_INT64 {
+        if l == 8 || c == 9 || c == 10 { return K_TS }
+        if c == 14 || (l == 10 && !e.signed) { return K_UINT }
+        if (c == NONE && (l == 0 || l == 10)) || c == 18 { return K_INT }
+        return K_NONE
+    }
+    if e.ty == PT_FLOAT && l == 0 { return K_F32 }
+    if e.ty == PT_DOUBLE { return K_F64 }
+    if e.ty == PT_BYTES {
+        if c == 0 || c == 4 || c == 19 || l == 1 || l == 4 || l == 12 { return K_STR }
+        return K_BIN
+    }
+    if e.ty == PT_FIXED && e.type_len >= 1 && e.type_len <= 4096 && l == 0 && c == NONE { return K_BIN }
+    K_NONE
+}
+
+pub fn fields_of(d: [u8], m: FileMeta) -> Vec<Field> fails { Bad } {
+    if m.schema.len() == 0 { fail bad("empty schema") }
+    if m.schema[0].children != m.schema.len() - 1 { fail bad("nested columns are not supported") }
+    let out: Vec<Field> = []
+    for i in 1..m.schema.len() {
+        let e = m.schema[i]
+        if e.children != 0 || e.repetition > 1 { fail bad("nested columns are not supported") }
+        let name = utf8(d[e.name_at..e.name_at + e.name_len])?
+        let unit = if e.converted == 9 { 1u64 } else if e.converted == 10 { 2u64 } else { e.unit }
+        out.push(Field { name: move name, kind: classify(e), physical: e.ty, type_len: e.type_len, scale: e.scale, unit: unit, optional: e.repetition == 1 })
+    }
+    for g in 0..m.groups.len() {
+        if m.groups[g].chunks.len() != out.len() { fail bad("row group does not match the schema") }
+        for i in 0..out.len() {
+            let c = m.groups[g].chunks[i]
+            if c.ty != out[i].physical || c.values != m.groups[g].rows { fail bad("column chunk disagrees with the schema") }
+        }
+    }
+    out
+}
+
+pub fn utf8(d: [u8]) -> str fails { Bad } {
+    try {
+        std.text.from_utf8_slice(d)?
+    } catch {
+        std.Malformed { .. } => { fail bad("string is not UTF-8") },
+    }
+}

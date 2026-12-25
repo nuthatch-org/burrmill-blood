@@ -1,0 +1,6 @@
+namespace bkernel;
+
+/// Every failure: a message and exit 2, never a trap.
+pub enum Bad { Msg { text: str } }
+
+pub fn bad(text: str) -> Bad { Bad.Msg { text: text.clone() } }

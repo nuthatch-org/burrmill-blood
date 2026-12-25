@@ -1,0 +1,116 @@
+namespace bkernel;
+
+fn physical_name(t: u64) -> str {
+    let names: str = "BOOLEAN INT32 INT64 INT96 FLOAT DOUBLE BYTE_ARRAY FIXED_LEN_BYTE_ARRAY"
+    let parts = names.split(" ")
+    if t < parts.len() { parts[t].clone() } else { "UNKNOWN" }
+}
+
+fn kind_name(f: Field) -> str {
+    let names: str = "unsupported boolean int uint float double string binary date timestamp decimal"
+    let parts = names.split(" ")
+    let base = parts[f.kind.to_u64()].clone()
+    if f.kind == K_DEC {
+        let scale = f.scale
+        "$base($scale)"
+    } else if f.kind == K_TS {
+        base.push(if f.unit == 1 { "[ms]" } else if f.unit == 3 { "[ns]" } else { "[us]" })
+        base
+    } else {
+        base
+    }
+}
+
+fn codec_name(c: u64) -> str {
+    let names: str = "UNCOMPRESSED SNAPPY GZIP LZO BROTLI LZ4 ZSTD LZ4_RAW"
+    let parts = names.split(" ")
+    if c < parts.len() { parts[c].clone() } else { "UNKNOWN" }
+}
+
+fn put_encodings(mut out: std.bytes.Bytes, mask: u64) {
+    let names: str = "PLAIN ? PLAIN_DICTIONARY RLE BIT_PACKED DELTA_BINARY_PACKED DELTA_LENGTH_BYTE_ARRAY DELTA_BYTE_ARRAY RLE_DICTIONARY BYTE_STREAM_SPLIT"
+    let parts = names.split(" ")
+    let first = true
+    out.push_byte('[')
+    for i in 0..64u64 {
+        if (mask >> i) & 1 == 0 { continue }
+        if !first { out.push_byte(',') }
+        first = false
+        put_name(mut out, if i < parts.len() { parts[i].clone() } else { "UNKNOWN" })
+    }
+    out.push_byte(']')
+}
+
+/// A min or max as a value of the column, or null when absent or of a length that does not fit.
+fn put_stat(mut out: std.bytes.Bytes, d: [u8], f: Field, has: bool, at: u64, len: u64, raw: bool) fails { Bad } {
+    if !has || f.kind == K_NONE {
+        out.push_str("null")
+        return
+    }
+    let v = d[at..at + len]
+    let n: u64 = 0
+    if is_text(f.kind) {
+        // A truncated bound may end inside a character.
+        if f.kind == K_STR && !is_utf8(v) {
+            out.push_str("null")
+        } else {
+            put_value(mut out, f, 0, v, raw)
+        }
+    } else if stat_num(f, v, mut n)? {
+        put_value(mut out, f, n, v, raw)
+    } else {
+        out.push_str("null")
+    }
+}
+
+/// One file's schema, row groups and column chunks as a JSON document.
+pub fn inspect(d: [u8], m: FileMeta, fields: Vec<Field>, raw: bool, mut out: std.bytes.Bytes) fails { Bad } {
+    out.push_str("{\"rows\":")
+    out.push_u64(m.rows)
+    out.push_str(",\"columns\":[")
+    for i in 0..fields.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("\n {\"name\":")
+        put_name(mut out, fields[i].name)
+        out.push_str(",\"physical\":")
+        put_name(mut out, physical_name(fields[i].physical))
+        out.push_str(",\"type\":")
+        put_name(mut out, kind_name(fields[i]))
+        out.push_str(if fields[i].optional { ",\"nullable\":true}" } else { ",\"nullable\":false}" })
+    }
+    out.push_str("],\n\"row_groups\":[")
+    for g in 0..m.groups.len() {
+        if g > 0 { out.push_byte(',') }
+        out.push_str("\n {\"rows\":")
+        out.push_u64(m.groups[g].rows)
+        out.push_str(",\"chunks\":[")
+        for i in 0..fields.len() {
+            let c = m.groups[g].chunks[i]
+            if i > 0 { out.push_byte(',') }
+            out.push_str("\n  {\"codec\":")
+            put_name(mut out, codec_name(c.codec))
+            out.push_str(",\"encodings\":")
+            put_encodings(mut out, c.encodings)
+            out.push_str(",\"compressed_size\":")
+            out.push_u64(c.size)
+            out.push_str(",\"nulls\":")
+            if c.has_nulls { out.push_u64(c.nulls) } else { out.push_str("null") }
+            out.push_str(",\"min\":")
+            put_stat(mut out, d, fields[i], c.has_min, c.min_at, c.min_len, raw)?
+            out.push_str(",\"max\":")
+            put_stat(mut out, d, fields[i], c.has_max, c.max_at, c.max_len, raw)?
+            out.push_byte('}')
+        }
+        out.push_str("]}")
+    }
+    out.push_str("]}\n")
+}
+
+fn is_utf8(v: [u8]) -> bool {
+    try {
+        let _ = utf8(v)?
+        true
+    } catch {
+        Bad.Msg { .. } => false,
+    }
+}

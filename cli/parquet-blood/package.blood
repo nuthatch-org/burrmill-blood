@@ -1,0 +1,4 @@
+Package {
+    name: "parquet-blood"
+    entry: "bkernel.main"
+}

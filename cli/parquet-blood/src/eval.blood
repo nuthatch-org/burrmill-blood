@@ -1,0 +1,273 @@
+namespace bkernel;
+
+const OP_EQ: u8 = 1
+const OP_NE: u8 = 2
+const OP_LT: u8 = 3
+const OP_LE: u8 = 4
+const OP_GT: u8 = 5
+const OP_GE: u8 = 6
+const OP_NULL: u8 = 7
+const OP_NOT_NULL: u8 = 8
+
+pub struct Pred { col: u64, op: u8, num: u64, text: Vec<u8> }
+
+fn days_of(s: str) -> i64 fails { Bad } {
+    let parts = s.split("-")
+    if parts.len() != 3 { fail bad("a date is YYYY-MM-DD") }
+    let y = int_of(parts[0])?
+    let m = int_of(parts[1])?
+    let d = int_of(parts[2])?
+    if y < 1 || y > 9999 || m < 1 || m > 12 || d < 1 || d > 31 { fail bad("a date is YYYY-MM-DD") }
+    let yy = if m <= 2 { y - 1 } else { y }
+    let era = yy / 400
+    let yoe = yy - era * 400
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    era * 146097 + doe - 719468
+}
+
+pub fn int_of(s: str) -> i64 fails { Bad } {
+    try {
+        std.num.parse_i64(s)?
+    } catch {
+        _ => { fail bad("not an integer: $s") },
+    }
+}
+
+fn uint_of(s: str) -> u64 fails { Bad } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => { fail bad("not an unsigned integer: $s") },
+    }
+}
+
+/// The IEEE bits of a float literal; `nan`, `inf` and `-inf` in any case Python prints.
+fn float_bits_of(s: str) -> u64 fails { Bad } {
+    if s == "nan" || s == "NaN" { return 0x7ff8_0000_0000_0000 }
+    if s == "inf" || s == "Infinity" { return 0x7ff0_0000_0000_0000 }
+    if s == "-inf" || s == "-Infinity" { return 0xfff0_0000_0000_0000 }
+    try {
+        std.num.parse_f64(s)?.to_bits()
+    } catch {
+        _ => { fail bad("not a number: $s") },
+    }
+}
+
+fn decimal_of(s: str, scale: u64) -> i64 fails { Bad } {
+    let parts = s.split(".")
+    if parts.len() > 2 { fail bad("not a decimal: $s") }
+    let text = parts[0].clone()
+    let frac = if parts.len() == 2 { parts[1].clone() } else { "" }
+    if frac.len() > scale { fail bad("literal has more decimals than the column: $s") }
+    text.push(frac)
+    for _ in frac.len()..scale { text.push("0") }
+    int_of(text)?
+}
+
+/// A literal as the column's stored representation.
+fn literal(f: Field, s: str, mut p: Pred) fails { Bad } {
+    let k = f.kind
+    if k == K_STR || k == K_BIN {
+        let v = std.bytes.of_str(s)
+        p.text = move v
+    } else if k == K_BOOL {
+        if s != "true" && s != "false" { fail bad("a boolean is true or false") }
+        p.num = if s == "true" { 1u64 } else { 0u64 }
+    } else if k == K_INT || k == K_TS {
+        p.num = int_of(s)?.cast_unsigned()
+    } else if k == K_UINT {
+        p.num = uint_of(s)?
+    } else if k == K_DATE {
+        p.num = days_of(s)?.cast_unsigned()
+    } else if k == K_DEC {
+        p.num = decimal_of(s, f.scale)?.cast_unsigned()
+    } else if k == K_F32 {
+        p.num = f64.from_bits(float_bits_of(s)?).to_f32().to_bits().to_u64()
+    } else if k == K_F64 {
+        p.num = float_bits_of(s)?
+    } else {
+        fail bad("column ${f.name} cannot be filtered")
+    }
+}
+
+pub fn column_of(fields: Vec<Field>, name: str) -> u64 fails { Bad } {
+    for i in 0..fields.len() {
+        if fields[i].name == name { return i }
+    }
+    fail bad("no column $name")
+}
+
+/// `COL OP LITERAL`, `COL is null` or `COL is not null`. A quoted literal may hold spaces.
+pub fn parse_pred(fields: Vec<Field>, text: str) -> Pred fails { Bad } {
+    let words = text.split(" ")
+    if words.len() < 2 { fail bad("a filter is 'COL OP VALUE'") }
+    let col = column_of(fields, words[0])?
+    let p = Pred { col: col, op: 0, num: 0, text: [] }
+    let rest: str = ""
+    for i in 2..words.len() {
+        if i > 2 { rest.push(" ") }
+        rest.push(words[i])
+    }
+    let o = words[1].clone()
+    if o == "is" {
+        p.op = if rest == "null" { OP_NULL } else if rest == "not null" { OP_NOT_NULL } else { fail bad("expected 'is null' or 'is not null'") }
+        return p
+    }
+    p.op = if o == "=" { OP_EQ } else if o == "!=" { OP_NE } else if o == "<" { OP_LT } else if o == "<=" { OP_LE }
+        else if o == ">" { OP_GT } else if o == ">=" { OP_GE } else { fail bad("unknown operator $o") }
+    if words.len() < 3 { fail bad("missing value") }
+    if rest.len() >= 2 && rest.starts_with("'") && rest.ends_with("'") { rest = rest[1..rest.len() - 1].clone() }
+    literal(fields[col], rest, mut p)?
+    p
+}
+
+fn bytes_cmp(a: [u8], b: [u8]) -> i8 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] { return if a[i] < b[i] { -1i8 } else { 1i8 } }
+    }
+    if a.len() < b.len() { -1 } else if a.len() > b.len() { 1 } else { 0 }
+}
+
+fn float_of(k: u8, bits: u64) -> f64 { if k == K_F32 { f32.from_bits(bits.to_u32()).to_f64() } else { f64.from_bits(bits) } }
+
+/// DuckDB's total order: NaN equals NaN and is above everything; -0.0 equals 0.0.
+fn value_cmp(k: u8, a: u64, at: [u8], b: u64, bt: [u8]) -> i8 {
+    if k == K_STR || k == K_BIN { return bytes_cmp(at, bt) }
+    if k == K_F32 || k == K_F64 {
+        let x = float_of(k, a)
+        let y = float_of(k, b)
+        let xn = x != x
+        let yn = y != y
+        if xn || yn { return if xn && yn { 0i8 } else if xn { 1i8 } else { -1i8 } }
+        return if x < y { -1i8 } else if x > y { 1i8 } else { 0i8 }
+    }
+    if k == K_UINT || k == K_BOOL { return if a < b { -1i8 } else if a > b { 1i8 } else { 0i8 } }
+    let x = a.cast_signed()
+    let y = b.cast_signed()
+    if x < y { -1 } else if x > y { 1 } else { 0 }
+}
+
+fn holds(op: u8, c: i8) -> bool {
+    if op == OP_EQ { c == 0 } else if op == OP_NE { c != 0 } else if op == OP_LT { c < 0 }
+    else if op == OP_LE { c <= 0 } else if op == OP_GT { c > 0 } else { c >= 0 }
+}
+
+fn matches(f: Field, c: Column, row: u64, p: Pred) -> bool {
+    let present = c.valid[row] != 0
+    if p.op == OP_NULL { return !present }
+    if p.op == OP_NOT_NULL || !present { return present }
+    let order = if is_text(f.kind) {
+        value_cmp(f.kind, 0, span(c, row), 0, p.text.view_of())
+    } else {
+        value_cmp(f.kind, c.nums[row], p.text.view_of(), p.num, p.text.view_of())
+    }
+    holds(p.op, order)
+}
+
+/// A statistic as a stored value, if its length fits the type.
+fn stat_num(f: Field, v: [u8], mut out: u64) -> bool fails { Bad } {
+    if f.physical == PT_BOOL && v.len() == 1 {
+        out = v[0].to_u64()
+    } else if f.physical == PT_INT32 && v.len() == 4 {
+        let x = std.bytes.load_u32_le(v, 0).to_u64()
+        out = if f.kind != K_UINT && x >= 2_147_483_648 { x | 0xffff_ffff_0000_0000 } else { x }
+    } else if f.physical == PT_FLOAT && v.len() == 4 {
+        out = std.bytes.load_u32_le(v, 0).to_u64()
+    } else if (f.physical == PT_INT64 || f.physical == PT_DOUBLE) && v.len() == 8 {
+        out = std.bytes.load_u64_le(v, 0)
+    } else if f.kind == K_DEC && (f.physical == PT_BYTES || f.physical == PT_FIXED) && v.len() >= 1 && v.len() <= 8 {
+        out = big_endian(v)?
+    } else {
+        return false
+    }
+    true
+}
+
+/// True when the statistics prove no row of the chunk can pass `p`.
+fn rules_out(d: [u8], f: Field, c: Chunk, rows: u64, p: Pred) -> bool fails { Bad } {
+    if c.has_nulls {
+        if p.op == OP_NULL { return c.nulls == 0 }
+        if c.nulls == rows { return true }
+    }
+    if p.op == OP_NULL || p.op == OP_NOT_NULL { return false }
+    let float = f.kind == K_F32 || f.kind == K_F64
+    // Writers leave NaN out of min and max, and NaN is above everything.
+    if float {
+        let x = float_of(f.kind, p.num)
+        if x != x || p.op == OP_NE || p.op == OP_GT || p.op == OP_GE { return false }
+    }
+    let lo: i8 = 0
+    let hi: i8 = 0
+    let has_lo = false
+    let has_hi = false
+    let text = is_text(f.kind)
+    if c.has_min {
+        let v = d[c.min_at..c.min_at + c.min_len]
+        let n: u64 = 0
+        if text || stat_num(f, v, mut n)? {
+            lo = value_cmp(f.kind, n, v, p.num, p.text.view_of())
+            has_lo = true
+        }
+    }
+    if c.has_max {
+        let v = d[c.max_at..c.max_at + c.max_len]
+        let n: u64 = 0
+        if text || stat_num(f, v, mut n)? {
+            hi = value_cmp(f.kind, n, v, p.num, p.text.view_of())
+            has_hi = true
+        }
+    }
+    if p.op == OP_EQ { (has_lo && lo > 0) || (has_hi && hi < 0) }
+    else if p.op == OP_LT { has_lo && lo >= 0 }
+    else if p.op == OP_LE { has_lo && lo > 0 }
+    else if p.op == OP_GT { has_hi && hi <= 0 }
+    else if p.op == OP_GE { has_hi && hi < 0 }
+    else { has_lo && has_hi && lo == 0 && hi == 0 }
+}
+
+pub fn pruned(d: [u8], fields: Vec<Field>, g: RowGroup, preds: Vec<Pred>) -> bool fails { Bad } {
+    for i in 0..preds.len() {
+        let col = preds[i].col
+        if rules_out(d, fields[col], g.chunks[col], g.rows, preds[i])? { return true }
+    }
+    false
+}
+
+/// The wanted columns of one row group, indexed like `fields`; unwanted ones stay empty.
+pub fn load_group(d: [u8], fields: Vec<Field>, g: RowGroup, want: Vec<bool>, mut s: Scratch) -> Vec<Column> fails { Bad } {
+    let cols: Vec<Column> = []
+    for i in 0..fields.len() {
+        let c = new_column()
+        if want[i] { read_chunk(d, g.chunks[i], fields[i], g.rows, mut c, mut s)? }
+        cols.push(move c)
+    }
+    cols
+}
+
+fn selected(fields: Vec<Field>, cols: Vec<Column>, row: u64, preds: Vec<Pred>) -> bool {
+    for i in 0..preds.len() {
+        let col = preds[i].col
+        if !matches(fields[col], cols[col], row, preds[i]) { return false }
+    }
+    true
+}
+
+/// Writes passing rows as JSON lines, at most `limit` of them, which it counts down.
+pub fn emit_rows(fields: Vec<Field>, cols: Vec<Column>, rows: u64, show: Vec<u64>, preds: Vec<Pred>, raw: bool, mut limit: u64, mut out: std.bytes.Bytes) {
+    for row in 0..rows {
+        if limit == 0 { return }
+        if !selected(fields, cols, row, preds) { continue }
+        limit = limit - 1
+        out.push_byte('{')
+        for j in 0..show.len() {
+            if j > 0 { out.push_byte(',') }
+            let i = show[j]
+            put_name(mut out, fields[i].name)
+            out.push_byte(':')
+            put_cell(mut out, fields[i], cols[i], row, raw)
+        }
+        out.push_str("}\n")
+    }
+}

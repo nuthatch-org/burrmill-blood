@@ -1,0 +1,221 @@
+namespace bkernel;
+
+const MAX_PAGE: u64 = 268_435_456
+const MAX_VALUES: u64 = 67_108_864
+const MAX_TEXT: u64 = 2_147_483_647
+
+/// Buffers reused from page to page.
+pub struct Scratch {
+    page: Vec<u8>,
+    levels: Vec<u32>,
+    index: Vec<u32>,
+    dict: Column,
+    zstd: std.compress.zstd.DecompressScratch,
+    zout: Vec<u8>,
+}
+
+pub fn new_scratch() -> Scratch {
+    Scratch { page: [], levels: [], index: [], dict: new_column(), zstd: std.compress.zstd.DecompressScratch.new(), zout: [] }
+}
+
+/// Decompresses `src` into `s.page`: `raw_len` bytes followed by at least `PAD` spare ones.
+fn inflate(src: [u8], codec: u64, raw_len: u64, mut s: Scratch) fails { Bad } {
+    if raw_len > MAX_PAGE { fail bad("page too large") }
+    if s.page.len() < raw_len + PAD { s.page.resize_u8(raw_len + PAD, 0) }
+    if codec == 0 {
+        if src.len() != raw_len { fail bad("damaged page") }
+        s.page.copy_from_slice(0, src, 0, raw_len)
+    } else if codec == 1 {
+        snappy_into(src, mut s.page, raw_len)?
+    } else if codec == 6 {
+        s.zout.clear()
+        let got = try {
+            std.compress.zstd.decompress_with_scratch_into(src, raw_len, mut s.zstd, mut s.zout)?
+        } catch {
+            _ => { fail bad("damaged Zstd page") },
+        }
+        if got != raw_len || s.zout.len() != raw_len { fail bad("damaged Zstd page") }
+        s.page.copy_from_slice(0, s.zout.view_of(), 0, raw_len)
+    } else {
+        fail bad("unsupported compression codec")
+    }
+}
+
+/// A big-endian two's complement decimal of at most 8 bytes, sign extended.
+@overflow(wrap)
+fn big_endian(d: [u8]) -> u64 fails { Bad } {
+    if d.len() == 0 || d.len() > 8 { fail bad("decimal value is too wide") }
+    let v: u64 = if d[0] >= 128 { 0xffff_ffff_ffff_ffff } else { 0 }
+    for i in 0..d.len() { v = (v << 8) | d[i].to_u64() }
+    v
+}
+
+fn push_text(mut out: Column, f: Field, v: [u8]) fails { Bad } {
+    if f.kind == K_DEC {
+        out.nums.push(big_endian(v)?)
+    } else {
+        if f.kind == K_STR { let _ = utf8(v)? }
+        if v.len() > MAX_TEXT - out.bytes.len() { fail bad("too much string data") }
+        for i in 0..v.len() { out.bytes.push(v[i]) }
+        out.ends.push(out.bytes.len())
+    }
+}
+
+fn push_null(mut out: Column, f: Field) {
+    out.valid.push(0)
+    if is_text(f.kind) { out.ends.push(out.bytes.len()) } else { out.nums.push(0) }
+}
+
+/// `count` PLAIN values from `d[pos..end]`, appended without validity bytes.
+fn plain(f: Field, d: [u8], mut pos: u64, end: u64, count: u64, mut out: Column) fails { Bad } {
+    if f.physical == PT_BOOL {
+        if (count + 7) / 8 > end - pos { fail bad("truncated page") }
+        for i in 0..count { out.nums.push(((d[pos + i / 8] >> (i % 8).to_u8()) & 1).to_u64()) }
+    } else if f.physical == PT_BYTES {
+        for _ in 0..count {
+            if 4 > end - pos { fail bad("truncated page") }
+            let l = std.bytes.load_u32_le(d, pos).to_u64()
+            pos = pos + 4
+            if l > end - pos { fail bad("truncated page") }
+            push_text(mut out, f, d[pos..pos + l])?
+            pos = pos + l
+        }
+    } else if f.physical == PT_FIXED {
+        let w = f.type_len
+        if w == 0 || count * w > end - pos { fail bad("truncated page") }
+        for i in 0..count { push_text(mut out, f, d[pos + i * w..pos + (i + 1) * w])? }
+    } else {
+        let w: u64 = if f.physical == PT_INT32 || f.physical == PT_FLOAT { 4 } else { 8 }
+        if count * w > end - pos { fail bad("truncated page") }
+        for i in 0..count {
+            if w == 8 {
+                out.nums.push(std.bytes.load_u64_le(d, pos + i * 8))
+            } else if f.physical == PT_FLOAT || f.kind == K_UINT {
+                out.nums.push(std.bytes.load_u32_le(d, pos + i * 4).to_u64())
+            } else {
+                let v = std.bytes.load_u32_le(d, pos + i * 4).to_u64()
+                out.nums.push(if v >= 2_147_483_648 { v | 0xffff_ffff_0000_0000 } else { v })
+            }
+        }
+    }
+}
+
+/// One data page of either version: definition levels, then values or dictionary indexes.
+fn data_page(f: Field, p: Page, body: [u8], codec: u64, has_dict: bool, mut out: Column, mut s: Scratch) fails { Bad } {
+    let n = p.values
+    let v2 = p.kind == 3
+    let levels_len: u64 = 0
+    if v2 {
+        if p.rep_len != 0 { fail bad("repeated column") }
+        if p.def_len > body.len() || p.def_len > p.raw_len { fail bad("damaged page") }
+        levels_len = p.def_len
+    }
+    if s.levels.len() < n { s.levels = std.Vec.filled(n, 0u32) }
+    if !f.optional {
+        for i in 0..n { s.levels[i] = 1 }
+    } else if v2 {
+        if s.page.len() < levels_len + PAD { s.page.resize_u8(levels_len + PAD, 0) }
+        s.page.copy_from_slice(0, body, 0, levels_len)
+        let at: u64 = 0
+        let _ = hybrid(s.page.view_of(), mut at, levels_len, 1, n, mut s.levels)?
+    }
+    let codec_here = if v2 && !p.compressed { 0u64 } else { codec }
+    inflate(body[levels_len..body.len()], codec_here, p.raw_len - levels_len, mut s)?
+    let end = p.raw_len - levels_len
+    let pos: u64 = 0
+    if f.optional && !v2 {
+        if p.def_encoding != 3 { fail bad("unsupported definition level encoding") }
+        if 4 > end { fail bad("truncated page") }
+        let l = std.bytes.load_u32_le(s.page.view_of(), 0).to_u64()
+        if l > end - 4 { fail bad("truncated page") }
+        pos = 4
+        let _ = hybrid(s.page.view_of(), mut pos, 4 + l, 1, n, mut s.levels)?
+        pos = 4 + l
+    }
+    let present: u64 = 0
+    for i in 0..n { present = present + s.levels[i].to_u64() }
+    let dictionary = p.encoding == 8 || p.encoding == 2
+    let rle_bool = p.encoding == 3 && f.physical == PT_BOOL
+    let values = new_column()
+    if dictionary {
+        if !has_dict { fail bad("dictionary page is missing") }
+    } else if p.encoding == 0 {
+        plain(f, s.page.view_of(), mut pos, end, present, mut values)?
+    } else if !rle_bool {
+        fail bad("unsupported page encoding")
+    }
+    if (dictionary || rle_bool) && present > 0 {
+        if s.index.len() < present { s.index = std.Vec.filled(present, 0u32) }
+        let bits: u64 = 1
+        if dictionary {
+            if pos >= end { fail bad("truncated page") }
+            bits = s.page[pos].to_u64()
+            pos = pos + 1
+        } else {
+            if 4 > end - pos { fail bad("truncated page") }
+            pos = pos + 4
+        }
+        let top = hybrid(s.page.view_of(), mut pos, end, bits, present, mut s.index)?
+        if dictionary {
+            let size = if is_text(f.kind) { s.dict.ends.len() } else { s.dict.nums.len() }
+            if top.to_u64() >= size { fail bad("dictionary index out of range") }
+        }
+    }
+    let v: u64 = 0
+    for i in 0..n {
+        if s.levels[i] == 0 {
+            push_null(mut out, f)
+            continue
+        }
+        out.valid.push(1)
+        if rle_bool {
+            out.nums.push(s.index[v].to_u64())
+        } else if is_text(f.kind) {
+            let at: u64 = if dictionary { s.index[v].to_u64() } else { v }
+            let src = if dictionary { span(s.dict, at) } else { span(values, at) }
+            if src.len() > MAX_TEXT - out.bytes.len() { fail bad("too much string data") }
+            for j in 0..src.len() { out.bytes.push(src[j]) }
+            out.ends.push(out.bytes.len())
+        } else {
+            out.nums.push(if dictionary { s.dict.nums[s.index[v].to_u64()] } else { values.nums[v] })
+        }
+        v = v + 1
+    }
+}
+
+/// Appends one column chunk of `rows` values to `out`. `d` is the whole file.
+pub fn read_chunk(d: [u8], c: Chunk, f: Field, rows: u64, mut out: Column, mut s: Scratch) fails { Bad } {
+    if f.kind == K_NONE { fail bad("column ${f.name} has an unsupported type") }
+    if rows > MAX_VALUES { fail bad("row group is too large") }
+    if rows == 0 { return }
+    let start = c.data_page
+    if c.dict_page > 0 && c.dict_page < start { start = c.dict_page }
+    if start < 4 || start > d.len() || c.size > d.len() - start { fail bad("column chunk is outside the file") }
+    let chunk = d[start..start + c.size]
+    let pos: u64 = 0
+    let left = rows
+    let has_dict = false
+    while left > 0 {
+        let p = parse_page(chunk, mut pos)?
+        if p.len > chunk.len() - pos { fail bad("truncated page") }
+        let body = chunk[pos..pos + p.len]
+        pos = pos + p.len
+        if p.has_crc && std.hash.crc32(body).to_u64() != p.crc { fail bad("page checksum mismatch") }
+        if p.kind == 0 || p.kind == 3 {
+            if p.values > left || p.values == 0 { fail bad("page value count is wrong") }
+            data_page(f, p, body, c.codec, has_dict, mut out, mut s)?
+            left = left - p.values
+        } else if p.kind == 2 {
+            if p.encoding != 0 && p.encoding != 2 { fail bad("unsupported dictionary encoding") }
+            inflate(body, c.codec, p.raw_len, mut s)?
+            if p.values > p.raw_len * 8 { fail bad("damaged dictionary page") }
+            let dict = new_column()
+            let at: u64 = 0
+            plain(f, s.page.view_of(), mut at, p.raw_len, p.values, mut dict)?
+            s.dict = move dict
+            has_dict = true
+        } else {
+            fail bad("unsupported page type")
+        }
+    }
+}

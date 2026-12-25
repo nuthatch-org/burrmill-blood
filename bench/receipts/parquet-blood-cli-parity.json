@@ -1,0 +1,91 @@
+{
+  "duckdb": "2.0.1",
+  "pyarrow": "27.0.0",
+  "blood": "blood 0.0.22 (#609f4152, store vintage #97d9c993)",
+  "seed": 20261225,
+  "machine": "Darwin 25.5.0 arm64",
+  "results": {
+    "pyarrow read": {
+      "passed": 149,
+      "total": 149
+    },
+    "duckdb read": {
+      "passed": 149,
+      "total": 149
+    },
+    "pyarrow metadata": {
+      "passed": 128,
+      "total": 128
+    },
+    "duckdb filter": {
+      "passed": 396,
+      "total": 396
+    },
+    "duckdb agg": {
+      "passed": 172,
+      "total": 172
+    },
+    "duckdb pruning": {
+      "passed": 480,
+      "total": 480
+    },
+    "pruning happens": {
+      "passed": 1,
+      "total": 1
+    },
+    "head": {
+      "passed": 1,
+      "total": 1
+    },
+    "csv2parquet pyarrow": {
+      "passed": 300,
+      "total": 300
+    },
+    "csv2parquet duckdb": {
+      "passed": 300,
+      "total": 300
+    },
+    "csv2parquet own reader": {
+      "passed": 300,
+      "total": 300
+    },
+    "csv2parquet statistics": {
+      "passed": 526,
+      "total": 526
+    },
+    "property/fuzz": {
+      "passed": 10000,
+      "total": 10000
+    },
+    "unsupported refused": {
+      "passed": 9,
+      "total": 9
+    },
+    "shared source identical": {
+      "passed": 2,
+      "total": 2
+    },
+    "damaged structure": {
+      "passed": 601,
+      "total": 601
+    },
+    "page CRC": {
+      "passed": 288,
+      "total": 288
+    },
+    "damaged bytes": {
+      "passed": 6000,
+      "total": 6000
+    },
+    "damaged CSV": {
+      "passed": 7,
+      "total": 7
+    }
+  },
+  "damaged_bytes_refused": 2501,
+  "duckdb_direct_scan_differs": {
+    "cases": 7,
+    "of": 11497,
+    "without_nan_or_negative_zero": 0
+  }
+}
