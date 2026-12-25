@@ -235,17 +235,6 @@ pub fn pruned(d: [u8], fields: Vec<Field>, g: RowGroup, preds: Vec<Pred>) -> boo
     false
 }
 
-/// The wanted columns of one row group, indexed like `fields`; unwanted ones stay empty.
-pub fn load_group(d: [u8], fields: Vec<Field>, g: RowGroup, want: Vec<bool>, mut s: Scratch) -> Vec<Column> fails { Bad } {
-    let cols: Vec<Column> = []
-    for i in 0..fields.len() {
-        let c = new_column()
-        if want[i] { read_chunk(d, g.chunks[i], fields[i], g.rows, mut c, mut s)? }
-        cols.push(move c)
-    }
-    cols
-}
-
 fn selected(fields: Vec<Field>, cols: Vec<Column>, row: u64, preds: Vec<Pred>) -> bool {
     for i in 0..preds.len() {
         let col = preds[i].col
@@ -254,18 +243,28 @@ fn selected(fields: Vec<Field>, cols: Vec<Column>, row: u64, preds: Vec<Pred>) -
     true
 }
 
+/// `"name":` for each shown column, built once rather than once per cell.
+pub fn row_keys(fields: Vec<Field>, show: Vec<u64>) -> Vec<Vec<u8>> {
+    let keys: Vec<Vec<u8>> = []
+    for j in 0..show.len() {
+        let out = std.bytes.Bytes.new()
+        out.push_byte(if j == 0 { '{' } else { ',' })
+        put_name(mut out, fields[show[j]].name)
+        out.push_byte(':')
+        keys.push(std.bytes.Bytes.into_vec(move out))
+    }
+    keys
+}
+
 /// Writes passing rows as JSON lines, at most `limit` of them, which it counts down.
-pub fn emit_rows(fields: Vec<Field>, cols: Vec<Column>, rows: u64, show: Vec<u64>, preds: Vec<Pred>, raw: bool, mut limit: u64, mut out: std.bytes.Bytes) {
+pub fn emit_rows(fields: Vec<Field>, cols: Vec<Column>, rows: u64, show: Vec<u64>, keys: Vec<Vec<u8>>, preds: Vec<Pred>, raw: bool, mut limit: u64, mut out: std.bytes.Bytes) {
     for row in 0..rows {
         if limit == 0 { return }
         if !selected(fields, cols, row, preds) { continue }
         limit = limit - 1
-        out.push_byte('{')
         for j in 0..show.len() {
-            if j > 0 { out.push_byte(',') }
             let i = show[j]
-            put_name(mut out, fields[i].name)
-            out.push_byte(':')
+            out.push_bytes(keys[j].view_of())
             put_cell(mut out, fields[i], cols[i], row, raw)
         }
         out.push_str("}\n")

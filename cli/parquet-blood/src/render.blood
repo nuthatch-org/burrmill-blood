@@ -9,6 +9,15 @@ fn put_hex(mut out: std.bytes.Bytes, v: u64, digits: u64) {
 /// A JSON string. Input is UTF-8, so bytes from 0x80 pass through.
 fn put_string(mut out: std.bytes.Bytes, s: [u8]) {
     out.push_byte(34)
+    let plain = true
+    for i in 0..s.len() {
+        if s[i] < 32 || s[i] == 34 || s[i] == 92 { plain = false }
+    }
+    if plain {
+        out.push_bytes(s)
+        out.push_byte(34)
+        return
+    }
     for i in 0..s.len() {
         let b = s[i]
         if b == 34 || b == 92 {

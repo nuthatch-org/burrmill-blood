@@ -1,17 +1,23 @@
 namespace bkernel;
 
 /// CSV to Parquet: PLAIN, uncompressed, v1 pages with CRC-32 and exact statistics, all OPTIONAL.
-struct Csv { cells: Vec<Vec<u8>>, null: Vec<bool>, width: u64 }
+/// Cells are kept end to end in `text`: a vector per cell cost more than the data.
+struct Csv { text: Vec<u8>, ends: Vec<u64>, null: Vec<bool>, width: u64 }
+
+fn cell(t: Csv, at: u64) -> [u8] {
+    let from: u64 = if at == 0 { 0 } else { t.ends[at - 1] }
+    t.text.view_of()[from..t.ends[at]]
+}
 
 /// RFC 4180. An unquoted empty field is NULL; `""` is the empty string.
 fn parse_csv(d: [u8]) -> Csv fails { Bad } {
-    let t = Csv { cells: [], null: [], width: 0 }
+    let t = Csv { text: [], ends: [], null: [], width: 0 }
     let n = d.len()
     let pos: u64 = 0
     if n >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { pos = 3 }
     let in_row: u64 = 0
     while pos < n || in_row > 0 {
-        let cell: Vec<u8> = []
+        let from = t.text.len()
         let quoted = pos < n && d[pos] == 34
         if quoted {
             pos = pos + 1
@@ -25,18 +31,18 @@ fn parse_csv(d: [u8]) -> Csv fails { Bad } {
                         break
                     }
                 }
-                cell.push(d[pos])
+                t.text.push(d[pos])
                 pos = pos + 1
             }
             if pos < n && d[pos] != 44 && d[pos] != 10 && d[pos] != 13 { fail bad("text after a closing quote") }
         } else {
             while pos < n && d[pos] != 44 && d[pos] != 10 && d[pos] != 13 {
-                cell.push(d[pos])
+                t.text.push(d[pos])
                 pos = pos + 1
             }
         }
-        t.null.push(!quoted && cell.len() == 0)
-        t.cells.push(move cell)
+        t.null.push(!quoted && t.text.len() == from)
+        t.ends.push(t.text.len())
         in_row = in_row + 1
         if pos < n && d[pos] == 44 {
             pos = pos + 1
@@ -70,10 +76,10 @@ fn infer(t: Csv, col: u64) -> u8 fails { Bad } {
         let all = true
         let any = false
         let row: u64 = t.width
-        while all && row + col < t.cells.len() {
+        while all && row + col < t.ends.len() {
             if !t.null[row + col] {
                 any = true
-                all = parses(k, utf8(t.cells[row + col].view_of())?)
+                all = parses(k, utf8(cell(t, row + col))?)
             }
             row = row + t.width
         }
@@ -159,6 +165,7 @@ fn write_chunk(t: Csv, col: u64, kind: u8, name: str, from: u64, to: u64, mut fi
     let seen = false
     let bits: u8 = 0
     let nbits: u8 = 0
+    let f = Field { name: name.clone(), kind: kind, physical: 0, type_len: 0, scale: 0, unit: 0, optional: true }
     for r in from..to {
         let at = (r + 1) * t.width + col
         if t.null[at] {
@@ -166,8 +173,7 @@ fn write_chunk(t: Csv, col: u64, kind: u8, name: str, from: u64, to: u64, mut fi
             continue
         }
         let p = Pred { col: 0, op: 0, num: 0, text: [] }
-        let f = Field { name: name.clone(), kind: kind, physical: 0, type_len: 0, scale: 0, unit: 0, optional: true }
-        let s = utf8(t.cells[at].view_of())?
+        let s = utf8(cell(t, at))?
         literal(f, s, mut p)?
         if kind == K_DATE {
             let day = p.num.cast_signed()
@@ -197,7 +203,6 @@ fn write_chunk(t: Csv, col: u64, kind: u8, name: str, from: u64, to: u64, mut fi
             hi = p.num
             hi_text = p.text.clone()
         }
-        seen = true
     }
     if nbits > 0 { body.push_byte(bits) }
     if body.len() > 268_435_456 { fail bad("page too large: use a smaller --row-group-size") }
@@ -269,7 +274,7 @@ pub fn csv_to_parquet(d: [u8], types: str, group_size: u64) -> Vec<u8> fails { B
     let w = t.width
     let names: Vec<str> = []
     for c in 0..w {
-        let name = utf8(t.cells[c].view_of())?
+        let name = utf8(cell(t, c))?
         if name == "" { fail bad("empty column name") }
         for n in names {
             if n == name { fail bad("duplicate column $name") }
@@ -298,7 +303,7 @@ pub fn csv_to_parquet(d: [u8], types: str, group_size: u64) -> Vec<u8> fails { B
         if kinds[c] == K_NONE { kinds[c] = infer(t, c)? }
     }
 
-    let rows = t.cells.len() / w - 1
+    let rows = t.ends.len() / w - 1
     let file = std.bytes.Bytes.new()
     file.push_str("PAR1")
     let ngroups = (rows + group_size - 1) / group_size

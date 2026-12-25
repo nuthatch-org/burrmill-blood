@@ -56,8 +56,28 @@ fn options(args: Vec<str>) -> Opts fails { Bad } {
     o
 }
 
-fn read_file(path: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
-    std.sys.Fs.read(path)?
+// Positional reads, never a mapping: a file truncated by another process gives a short read and a
+// clean error instead of SIGBUS.
+fn read_at(fd: std.os.Fd, at: u64, len: u64, mut into: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    into.clear()
+    while into.view_of().len() < len {
+        let have = into.view_of().len()
+        if std.sys.Fs.read_at(fd, at + have, len - have, mut into)? == 0 { fail bad("truncated Parquet file") }
+    }
+}
+
+/// Reads the footer into `footer` and returns the file's size.
+fn read_footer(fd: std.os.Fd, mut footer: std.bytes.Bytes) -> u64 needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let n = std.sys.Fs.size(fd)?
+    let head = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    if n >= 12 {
+        read_at(fd, 0, 4, mut head)?
+        read_at(fd, n - 8, 8, mut tail)?
+    }
+    let len = footer_len(n, head.view_of(), tail.view_of())?
+    read_at(fd, n - 8 - len, len, mut footer)?
+    n
 }
 
 fn same_schema(a: Vec<Field>, b: Vec<Field>) fails { Bad } {
@@ -72,10 +92,13 @@ fn same_schema(a: Vec<Field>, b: Vec<Field>) fails { Bad } {
 fn scan(command: str, o: Opts) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.sys.IoError } {
     // Every footer is checked before anything is printed.
     let fields: Vec<Field> = []
+    let footer = std.bytes.Bytes.new()
     for f in 0..o.files.len() {
-        let d = read_file(o.files[f])?
-        let m = parse_footer(d.view_of())?
-        let here = fields_of(d.view_of(), m)?
+        let fd = std.sys.Fs.open(o.files[f], std.sys.OpenHow.Read)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let _ = read_footer(fd, mut footer)?
+        let m = parse_footer(footer.view_of())?
+        let here = fields_of(footer.view_of(), m)?
         if f == 0 { fields = move here } else { same_schema(fields, here)? }
     }
     let preds: Vec<Pred> = []
@@ -115,9 +138,13 @@ fn scan(command: str, o: Opts) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, 
     let out = std.bytes.Bytes.new()
     let scanned: u64 = 0
     let skipped: u64 = 0
+    let keys = row_keys(fields, show)
+    let chunk = std.bytes.Bytes.new()
     for f in 0..o.files.len() {
-        let data = read_file(o.files[f])?
-        let d = data.view_of()
+        let fd = std.sys.Fs.open(o.files[f], std.sys.OpenHow.Read)?
+        defer { let _ = try std.sys.Fs.close(move fd) }
+        let n = read_footer(fd, mut footer)?
+        let d = footer.view_of()
         let m = parse_footer(d)?
         // Each file has its own physical layout: a decimal may be INT64 here and fixed bytes there.
         let here = fields_of(d, m)?
@@ -129,12 +156,23 @@ fn scan(command: str, o: Opts) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, 
                 continue
             }
             scanned = scanned + 1
-            let cols = load_group(d, here, m.groups[g], want, mut scratch)?
+            let cols: Vec<Column> = []
+            for i in 0..here.len() {
+                let col = new_column()
+                if want[i] {
+                    let c = m.groups[g].chunks[i]
+                    let rows = m.groups[g].rows
+                    let start = chunk_start(n, c, here[i], rows)?
+                    if rows > 0 { read_at(fd, start, c.size, mut chunk)? }
+                    read_chunk(chunk.view_of(), c, here[i], rows, mut col, mut scratch)?
+                }
+                cols.push(move col)
+            }
             let rows = m.groups[g].rows
             if grouped {
                 accumulate(fields, cols, rows, preds, key, aggs, o.raw, mut groups)?
             } else {
-                emit_rows(fields, cols, rows, show, preds, o.raw, mut limit, mut out)
+                emit_rows(fields, cols, rows, show, keys, preds, o.raw, mut limit, mut out)
                 std.sys.Stdio.write_out(out.view_of())?
                 out.clear()
             }
@@ -152,9 +190,12 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.sys.
     let command = args[0].clone()
     let o = options(args)?
     if command == "inspect" {
+        let footer = std.bytes.Bytes.new()
         for path in o.files {
-            let data = read_file(path)?
-            let d = data.view_of()
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Read)?
+            defer { let _ = try std.sys.Fs.close(move fd) }
+            let _ = read_footer(fd, mut footer)?
+            let d = footer.view_of()
             let m = parse_footer(d)?
             let fields = fields_of(d, m)?
             let out = std.bytes.Bytes.new()
@@ -167,7 +208,7 @@ fn run(args: Vec<str>) needs { std.sys.Fs, std.sys.Stdio } fails { Bad, std.sys.
     } else if command == "csv2parquet" {
         if o.files.len() != 2 { fail bad("usage: parquet-blood csv2parquet IN.csv OUT.parquet") }
         if o.files[0] == o.files[1] { fail bad("input and output are the same file") }
-        let data = read_file(o.files[0])?
+        let data = std.sys.Fs.read(o.files[0])?
         let out = csv_to_parquet(data.view_of(), o.types, o.group_size)?
         std.sys.Fs.write(o.files[1], out)?
     } else {

@@ -12,15 +12,16 @@ pub struct Agg { op: u8 = 0, col: u64 = 999_999 }
 
 pub struct State { count: u64, isum: Wide, fsum: f64, num: u64, text: Vec<u8> }
 
-/// Groups in first-seen order. A key is the group value's own rendering.
-pub struct Groups { index: Map<str, u64>, keys: Vec<str>, states: Vec<State> }
+/// Groups in first-seen order. A key is the group value's own rendering, unless it packs into one
+/// word: then `words` finds the group without building a string for every row.
+pub struct Groups { index: Map<str, u64>, words: Map<u64, u64>, nulls: u64, keys: Vec<str>, states: Vec<State> }
 
 fn push_states(mut g: Groups, n: u64) {
     for _ in 0..n { g.states.push(State { count: 0, isum: Wide {}, fsum: 0.0, num: 0, text: [] }) }
 }
 
 pub fn new_groups(grouped: bool, naggs: u64) -> Groups {
-    let g = Groups { index: Map.new(), keys: [], states: [] }
+    let g = Groups { index: Map.new(), words: Map.new(), nulls: std.u64.MAX, keys: [], states: [] }
     // Without GROUP BY there is one row even over no input.
     if !grouped {
         g.keys.push("")
@@ -41,20 +42,57 @@ pub fn check_aggs(fields: Vec<Field>, aggs: Vec<Agg>) fails { Bad } {
     }
 }
 
-/// Group keys follow DuckDB: -0.0 joins 0.0 and every NaN is one group.
 fn key_of(f: Field, c: Column, row: u64, raw: bool) -> str fails { Bad } {
     let out = std.bytes.Bytes.new()
-    if c.valid[row] != 0 && (f.kind == K_F32 || f.kind == K_F64) {
-        let x = float_of(f.kind, c.nums[row])
-        let narrow = f.kind == K_F32
-        let bits = c.nums[row]
-        if x == 0.0 { bits = 0 }
-        if x != x { bits = if narrow { 0x7fc0_0000u64 } else { 0x7ff8_0000_0000_0000u64 } }
-        put_float(mut out, bits, narrow, raw)
-    } else {
-        put_cell(mut out, f, c, row, raw)
-    }
+    put_cell(mut out, f, c, row, raw)
     utf8(out.view_of())?
+}
+
+/// Group keys follow DuckDB: -0.0 joins 0.0 and every NaN is one group.
+/// The group of `row` as one word: any fixed width value, or a string of up to 7 bytes.
+fn word_of(f: Field, c: Column, row: u64, mut word: u64) -> bool {
+    if is_text(f.kind) {
+        let v = span(c, row)
+        if v.len() > 7 { return false }
+        let packed: u64 = v.len()
+        for i in 0..v.len() { packed = (packed << 8u64) | v[i].to_u64() }
+        word = packed
+    } else if f.kind == K_F32 || f.kind == K_F64 {
+        let x = float_of(f.kind, c.nums[row])
+        word = if x != x { 0x7ff8_0000_0000_0000u64 } else if x == 0.0 { 0u64 } else { x.to_bits() }
+    } else {
+        word = c.nums[row]
+    }
+    true
+}
+
+/// A new group. It shows its first row's value: -0.0 stays -0.0.
+fn add_group(f: Field, c: Column, row: u64, naggs: u64, raw: bool, mut g: Groups) -> u64 fails { Bad } {
+    let at = g.keys.len()
+    let shown = std.bytes.Bytes.new()
+    put_cell(mut shown, f, c, row, raw)
+    g.keys.push(utf8(shown.view_of())?)
+    push_states(mut g, naggs)
+    at
+}
+
+fn group_at(f: Field, c: Column, row: u64, naggs: u64, raw: bool, mut g: Groups) -> u64 fails { Bad } {
+    if c.valid[row] == 0 {
+        if g.nulls == std.u64.MAX { g.nulls = add_group(f, c, row, naggs, raw, mut g)? }
+        return g.nulls
+    }
+    let word: u64 = 0
+    if word_of(f, c, row, mut word) {
+        if g.words.lookup(word) is .Some(found) { return found }
+        let at = add_group(f, c, row, naggs, raw, mut g)?
+        g.words.insert(word, at)
+        return at
+    }
+    let k = key_of(f, c, row, raw)?
+    if g.index.lookup(k.clone()) is .Some(found) { return found }
+    let at = add_group(f, c, row, naggs, raw, mut g)?
+    g.index.insert(move k, at)
+    at
 }
 
 fn step(mut s: State, f: Field, a: Agg, c: Column, row: u64) {
@@ -97,20 +135,7 @@ pub fn accumulate(fields: Vec<Field>, cols: Vec<Column>, rows: u64, preds: Vec<P
     for row in 0..rows {
         if !selected(fields, cols, row, preds) { continue }
         let at: u64 = 0
-        if key != STAR {
-            let k = key_of(fields[key], cols[key], row, raw)?
-            if g.index.lookup(k.clone()) is .Some(found) {
-                at = found
-            } else {
-                at = g.keys.len()
-                g.index.insert(move k, at)
-                // The group shows its first row's value: -0.0 stays -0.0.
-                let shown = std.bytes.Bytes.new()
-                put_cell(mut shown, fields[key], cols[key], row, raw)
-                g.keys.push(utf8(shown.view_of())?)
-                push_states(mut g, n)
-            }
-        }
+        if key != STAR { at = group_at(fields[key], cols[key], row, n, raw, mut g)? }
         for j in 0..n {
             let a = aggs[j]
             if a.col == STAR {
