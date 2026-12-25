@@ -94,3 +94,14 @@ pub fn push_f64(mut out: std.bytes.Bytes, x: f64) {
     out.push_str("f")
     out.push_u64(std.f64.to_bits(x))
 }
+
+// Exchange: exact 128-bit sums, so merging in any order gives the same bits.
+
+@overflow(wrap)
+fn merge_sum(mut a: Sum, b: Sum) {
+    let lo = a.lo + b.lo
+    let carry: i64 = if lo < a.lo { 1 } else { 0 }
+    a.lo = lo
+    a.hi = a.hi + b.hi + carry
+    a.n = a.n + b.n
+}

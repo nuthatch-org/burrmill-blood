@@ -4,7 +4,8 @@ namespace bkernel;
 // Q6 and Q1 call the range kernels of q.blood; the grouped `agg` loop still repeats agg.blood.
 //
 // Parquet: one row group is one morsel, read with positional reads (no mapping) and decoded and
-// aggregated by the same worker. `--morsel` does not apply to it. `agg` decodes on one thread.
+// aggregated by the same worker, with as many reader tasks running ahead. `--morsel` does not apply
+// to it. `agg` decodes on one thread.
 
 const MORSEL_ROWS: u64 = 122880
 const REUSE_BYTES: u64 = 67_108_864
@@ -58,7 +59,7 @@ fn run_parallel(args: Vec<str>, threads: u64, morsel: u64) needs { std.sys.Fs, s
     if words.len() < 2 { fail bad("usage: burrmill-blood q6|q1 FILE, or agg FILE VALUE [KEY]") }
     let start = std.perf.now_ns()
     let answer = if !is_parquet(words[1]) {
-        run_mapped(words, threads, morsel)?
+        run_bkc(words, threads, morsel)?
     } else if words[0] == "agg" {
         let loaded_table = load(words)?
         let at = std.perf.now_ns()
@@ -95,31 +96,39 @@ fn run_parallel(args: Vec<str>, threads: u64, morsel: u64) needs { std.sys.Fs, s
 
 struct Answer { loaded: u64, allocs: u64, alloc_bytes: u64, out: std.bytes.Bytes }
 
-// BKC1 stays mapped, so a file truncated by another process mid-run still raises SIGBUS.
-fn run_mapped(words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
-    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(words[1]))?
-    // Without read-ahead a cold mapping is demand-faulted page by page, far slower than read().
-    try {
-        map.advise(std.MmapAdvice.WillNeed)?
-    } catch {
-        std.os.Errno { .. } => {},
-    }
-    let result = try execute(map.view_of(), words, threads, morsel)
-    try {
-        map.close()?
-    } catch {
-        std.os.Errno { .. } => { fail bad("cannot unmap the input") },
-    }
-    result?
+// Read, not mapped: a file truncated by another process mid-run is a clean error, not SIGBUS.
+fn run_bkc(words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.sys.Fs, std.tasks.Tasks } fails { Bad, std.sys.IoError } {
+    // Sized up front: growing the buffer past 2 GiB doubles peak memory.
+    let d = std.bytes.Bytes.with_capacity(std.sys.Fs.stat(words[1])?.len + 65_536)
+    std.sys.Fs.read_into(words[1], mut d)?
+    execute(d.view_of(), words, threads, morsel)?
 }
 
 // Parquet: workers claim row groups; each keeps its own buffers and partial answer.
 
 struct GroupPart { failed: bool, total: Sum, slot: Vec<u32>, groups: Vec<Group> }
 
-struct Worker { buf: std.bytes.Bytes, out: Vec<u8>, dests: Vec<Dest>, s: Scratch }
+struct Worker { buf: std.bytes.Bytes, out: Vec<u8>, dests: Vec<Dest>, s: Scratch, sel: Sel }
+
+// Late materialization for Q6. False asks for the full decode of this group.
+fn scan_group(plan: Plan, p: Pick, fd: std.os.Fd, names: Vec<str>, mut w: Worker, mut total: Sum) -> bool needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    start_scan(mut w.sel, p.rows)
+    let found = Sum {}
+    for i in 0..names.len() {
+        let span = pick_span(plan, p, names, i)?
+        read_exact(fd, span.at, span.len, mut w.buf)?
+        if !scan_pick(plan, p, i, w.buf.view_of(), mut w.s, mut w.sel, mut found)? { return false }
+    }
+    merge_sum(mut total, found)
+    true
+}
 
 fn run_group(plan: Plan, p: Pick, q6_query: bool, names: Vec<str>, mut w: Worker, mut part: GroupPart) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(plan.files[p.file].path, std.sys.OpenHow.Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    if q6_query && can_scan(plan, p) {
+        if scan_group(plan, p, fd, names, mut w, mut part.total)? { return }
+    }
     let size = layout(plan.kinds, p.rows, mut w.dests)?
     // A damaged footer can claim billions of rows: take those untouched from the OS, not memset.
     if size > REUSE_BYTES {
@@ -128,8 +137,6 @@ fn run_group(plan: Plan, p: Pick, q6_query: bool, names: Vec<str>, mut w: Worker
         w.out.clear()
         w.out.resize_u8(size, 0)
     }
-    let fd = std.sys.Fs.open(plan.files[p.file].path, std.sys.OpenHow.Read)?
-    defer { let _ = try std.sys.Fs.close(move fd) }
     for i in 0..names.len() {
         let span = pick_span(plan, p, names, i)?
         read_exact(fd, span.at, span.len, mut w.buf)?
@@ -140,6 +147,54 @@ fn run_group(plan: Plan, p: Pick, q6_query: bool, names: Vec<str>, mut w: Worker
         q6_range(w.out.view_of(), q6_cols(t)?, 0, p.rows, mut part.total)?
     } else {
         q1_range(w.out.view_of(), q1_cols(t)?, 0, p.rows, mut part.slot, mut part.groups)?
+    }
+}
+
+// Read-ahead: reader tasks, one per worker (a single one is outrun at 8 threads), pull upcoming
+// chunks into the page cache. Only a hint: errors are ignored, and a stall ends it, not the run.
+// `std.sys.advise_file` would be the cheaper way, but does nothing on macOS with Blood 0.0.22.
+const PATIENCE_NS: u64 = 200_000_000
+const GAP: u64 = 1_048_576
+const LEAD: u64 = 6
+
+fn warm_group(plan: Plan, p: Pick, names: Vec<str>, mut buf: std.bytes.Bytes) needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let fd = std.sys.Fs.open(plan.files[p.file].path, std.sys.OpenHow.Read)?
+    defer { let _ = try std.sys.Fs.close(move fd) }
+    let spans: Vec<ByteRange> = []
+    for i in 0..names.len() { spans.push(pick_span(plan, p, names, i)?) }
+    spans.sort_by(by_offset)
+    // Neighbouring chunks go in one request, reading across small gaps.
+    let at = spans[0].at
+    let end = at + spans[0].len
+    for i in 1..spans.len() {
+        let span = spans[i]
+        if span.at > end + GAP {
+            read_exact(fd, at, end - at, mut buf)?
+            at = span.at
+        }
+        if span.at + span.len > end { end = span.at + span.len }
+    }
+    read_exact(fd, at, end - at, mut buf)?
+}
+
+fn by_offset(a: ByteRange, b: ByteRange) -> std.Ordering {
+    if a.at < b.at { std.Ordering.Less } else if a.at > b.at { std.Ordering.Greater } else { std.Ordering.Equal }
+}
+
+fn read_ahead(plan: Plan, names: Vec<str>, lead: std.sync.Semaphore, next: std.sync.Atomic<u64>, claimed: std.sync.Atomic<u64>) needs { std.sys.Fs } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let m = next.fetch_add(1, std.sync.Ordering.Relaxed)
+        if m >= plan.picks.len() { break }
+        if !lead.acquire_timeout(1, std.time.nanos(PATIENCE_NS)) { return }
+        // A reader that starts late, or falls behind, skips what a worker already has.
+        if claimed.load(std.sync.Ordering.Relaxed) > m { continue }
+        try {
+            warm_group(plan, plan.picks[m], names, mut buf)?
+        } catch {
+            Bad.Msg { .. } => { return },
+            std.sys.IoError { .. } => { return },
+        }
     }
 }
 
@@ -157,13 +212,20 @@ fn run_groups(words: Vec<str>, threads: u64) -> Answer needs { std.sys.Fs, std.t
     let a0 = std.perf.heap_allocs()
     let b0 = std.perf.heap_bytes()
     let next = std.sync.Atomic.new(0u64)
-    let ids = worker_ids(threads)
-    let parts = std.tasks.par_map(ids, { _ =>
-        let w = Worker { buf: std.bytes.Bytes.new(), out: [], dests: [], s: scratch() }
+    // How many row groups the reader may run ahead of the workers' claims.
+    let lead = std.sync.Semaphore.new(threads * LEAD + 2)
+    let ahead = std.sync.Atomic.new(0u64)
+    let ids = worker_ids(threads * 2)
+    let parts = std.tasks.par_map(ids, { id =>
+        let w = Worker { buf: std.bytes.Bytes.new(), out: [], dests: [], s: scratch(), sel: selection() }
         let part = GroupPart { failed: false, total: Sum {}, slot: q1_slots(), groups: Vec.with_capacity(8) }
-        loop {
+        if id >= threads { read_ahead(plan, names, lead, ahead, next) }
+        while id < threads {
             let m = next.fetch_add(1, std.sync.Ordering.Relaxed)
-            if m >= plan.picks.len() || part.failed { break }
+            if m >= plan.picks.len() { break }
+            lead.release(1)
+            // A failed worker still claims, so the reader is never left waiting.
+            if part.failed { continue }
             try {
                 run_group(plan, plan.picks[m], q6_query, names, mut w, mut part)?
             } catch {
@@ -186,18 +248,6 @@ fn run_groups(words: Vec<str>, threads: u64) -> Answer needs { std.sys.Fs, std.t
     let allocs = std.perf.heap_allocs() - a0
     let alloc_bytes = std.perf.heap_bytes() - b0
     Answer { loaded: loaded, allocs: allocs, alloc_bytes: alloc_bytes, out: move out }
-}
-
-fn merge_groups(mut slot: Vec<u32>, mut into: Vec<Group>, from: [Group]) {
-    for g in from {
-        let at = group_of(g.key, mut slot, mut into)
-        into[at].rows = into[at].rows + g.rows
-        merge_sum(mut into[at].qty, g.qty)
-        merge_sum(mut into[at].price, g.price)
-        merge_sum(mut into[at].disc_price, g.disc_price)
-        merge_sum(mut into[at].charge, g.charge)
-        merge_sum(mut into[at].disc, g.disc)
-    }
 }
 
 fn execute(d: [u8], words: Vec<str>, threads: u64, morsel: u64) -> Answer needs { std.tasks.Tasks } fails { Bad } {
@@ -320,17 +370,6 @@ fn parse_parallel(d: [u8], threads: u64) -> Table needs { std.tasks.Tasks } fail
     Table { rows: rows, cols: move cols, names: move names }
 }
 
-// Exchange: exact 128-bit sums, so merging in any order gives the same bits.
-
-@overflow(wrap)
-fn merge_sum(mut a: Sum, b: Sum) {
-    let lo = a.lo + b.lo
-    let carry: i64 = if lo < a.lo { 1 } else { 0 }
-    a.lo = lo
-    a.hi = a.hi + b.hi + carry
-    a.n = a.n + b.n
-}
-
 fn morsel_count(rows: u64, morsel: u64) -> u64 {
     rows / morsel + (if rows % morsel == 0 { 0 } else { 1 })
 }
@@ -418,56 +457,6 @@ fn par_q1(d: [u8], t: Table, threads: u64, morsel: u64, mut out: std.bytes.Bytes
 }
 
 // Grouped integer aggregates: a hash table per worker, merged, then put back in first-row order.
-
-struct AggPart { index: Map<Vec<u8>, u64>, groups: Vec<Agg>, null_at: u64 }
-
-fn empty_agg() -> AggPart { AggPart { index: Map.new(), groups: [], null_at: 0 } }
-
-fn null_group(mut p: AggPart, row: u64) -> u64 {
-    if p.null_at == 0 {
-        p.groups.push(Agg { key_row: row, key_null: true, sum: Sum {} })
-        p.null_at = p.groups.len()
-    }
-    p.null_at - 1
-}
-
-fn key_group(d: [u8], k: Col, mut p: AggPart, row: u64) -> u64 {
-    let from = key_start(d, k, row)
-    let to = key_end(d, k, row)
-    try {
-        p.index.get(d[from..to].to_vec())?
-    } catch {
-        NotFound { .. } => {
-            p.index.insert(d[from..to].to_vec(), p.groups.len())
-            p.groups.push(Agg { key_row: row, sum: Sum {} })
-            p.groups.len() - 1
-        },
-    }
-}
-
-fn agg_range(d: [u8], k: Col, grouped: bool, v: Col, from: u64, to: u64, mut p: AggPart) {
-    for i in from..to {
-        let g: u64 = 0
-        if grouped {
-            g = if valid(d, k, i) { key_group(d, k, mut p, i) } else { null_group(mut p, i) }
-        }
-        update(d, v, i, mut p.groups[g])
-    }
-}
-
-fn merge_agg(mut a: Agg, b: Agg) {
-    if b.sum.n > 0 {
-        if a.sum.n == 0 || b.imin < a.imin { a.imin = b.imin }
-        if a.sum.n == 0 || b.imax > a.imax { a.imax = b.imax }
-    }
-    a.rows = a.rows + b.rows
-    merge_sum(mut a.sum, b.sum)
-    if b.key_row < a.key_row { a.key_row = b.key_row }
-}
-
-fn by_first_row(a: Agg, b: Agg) -> std.Ordering {
-    if a.key_row < b.key_row { std.Ordering.Less } else if a.key_row > b.key_row { std.Ordering.Greater } else { std.Ordering.Equal }
-}
 
 fn par_agg(d: [u8], t: Table, key: str, val: str, threads: u64, morsel: u64, mut out: std.bytes.Bytes) needs { std.tasks.Tasks } fails { Bad } {
     let v = t.col(val)?
