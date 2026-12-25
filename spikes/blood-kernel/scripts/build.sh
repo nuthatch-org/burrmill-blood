@@ -9,7 +9,7 @@ export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-8}"
 mkdir -p "$here/build"
 (cd "$here/blood" && "$BLOOD" check && "$BLOOD" build bkernel.main --release -o "$here/build/burrmill-blood")
 (cd "$here/rust" && CARGO_TARGET_DIR="$SPIKE_TARGET" cargo build --release --locked)
-cp "$SPIKE_TARGET/release/bkc-convert" "$SPIKE_TARGET/release/rust-kernel" "$here/build/"
+cp "$SPIKE_TARGET/release/bkc-convert" "$SPIKE_TARGET/release/rust-kernel" "$SPIKE_TARGET/release/bkc-parquet-variant" "$here/build/"
 # In nuthatch-org/burrmill the Rust engine is this repo. In nuthatch-org/burrmill-blood it is not:
 # point BURRMILL_SRC at a nuthatch-org/burrmill checkout, or BURRMILL_BIN at a built burrmill binary.
 # Without either, the burrmill build is skipped; run the differential with --no-burrmill.

@@ -1,0 +1,166 @@
+{
+ "seed": 20261224,
+ "fuzz_seed": 20261225,
+ "damage_per_file": 600,
+ "layouts": {
+  "none, one page": [
+   "none",
+   1000000000,
+   1000000,
+   1000000,
+   0
+  ],
+  "snappy, 7 row pages": [
+   "snappy",
+   7,
+   1000000,
+   1000000,
+   0
+  ],
+  "zstd, 100 row pages": [
+   "zstd",
+   100,
+   1000000,
+   1000000,
+   0
+  ],
+  "snappy, dictionary off": [
+   "snappy",
+   333,
+   1000000,
+   0,
+   0
+  ],
+  "zstd, dictionary falls back": [
+   "zstd",
+   64,
+   1000000,
+   64,
+   0
+  ],
+  "snappy, 50 row groups": [
+   "snappy",
+   20,
+   50,
+   1000000,
+   0
+  ],
+  "snappy, empty row groups": [
+   "snappy",
+   100,
+   1000,
+   1000000,
+   3
+  ]
+ },
+ "categories": {
+  "TPC-H shaped happy path and predicate boundaries": {
+   "cases": 51,
+   "passed": 51,
+   "both_error": 0
+  },
+  "NULLs": {
+   "cases": 36,
+   "passed": 36,
+   "both_error": 0
+  },
+  "empty, single-row and batch boundaries": {
+   "cases": 99,
+   "passed": 99,
+   "both_error": 0
+  },
+  "high-cardinality and skewed keys": {
+   "cases": 18,
+   "passed": 18,
+   "both_error": 0
+  },
+  "numeric boundaries, NaN, overflow": {
+   "cases": 389,
+   "passed": 389,
+   "both_error": 14
+  },
+  "string edge cases": {
+   "cases": 34,
+   "passed": 34,
+   "both_error": 0
+  },
+  "none, one page": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "snappy, 7 row pages": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "zstd, 100 row pages": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "snappy, dictionary off": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "zstd, dictionary falls back": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "snappy, 50 row groups": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "snappy, empty row groups": {
+   "cases": 157,
+   "passed": 157,
+   "both_error": 0
+  },
+  "row-group pruning and multi-file": {
+   "cases": 48,
+   "passed": 48,
+   "both_error": 0
+  },
+  "must refuse": {
+   "cases": 525,
+   "passed": 525
+  },
+  "must not trap or hang": {
+   "cases": 5400,
+   "passed": 5400,
+   "refused": 2480
+  },
+  "fuzz": {
+   "cases": 10000,
+   "passed": 10000,
+   "both_error": 95
+  }
+ },
+ "totals": {
+  "m1_cases_from_parquet": {
+   "passed": 627,
+   "cases": 627
+  },
+  "layout_and_pruning": {
+   "passed": 1147,
+   "cases": 1147
+  },
+  "fuzz_from_parquet": {
+   "passed": 10000,
+   "cases": 10000
+  },
+  "damaged_refused": {
+   "passed": 525,
+   "cases": 525
+  },
+  "damaged_no_trap": {
+   "passed": 5400,
+   "cases": 5400
+  }
+ },
+ "failures": [],
+ "seconds": 200.6
+}

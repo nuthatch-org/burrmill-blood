@@ -1,0 +1,283 @@
+namespace bkernel;
+
+/// Parquet footer and page header structures, only the fields the reader uses.
+const PT_INT32: u64 = 1
+const PT_INT64: u64 = 2
+const PT_DOUBLE: u64 = 5
+const PT_BYTE_ARRAY: u64 = 6
+/// `converted` value of a schema element that has none.
+const NO_TYPE: u64 = 999
+
+@derive(Copy)
+pub struct Elem { ty: u64 = 999, repetition: u64 = 0, children: u64 = 0, converted: u64 = 999, scale: u64 = 0, logical: u64 = 0, name_at: u64 = 0, name_len: u64 = 0 }
+
+/// One column chunk. `min` and `max` are present only for 4 or 8 byte integer statistics.
+@derive(Copy)
+pub struct Chunk {
+    ty: u64 = 999,
+    codec: u64 = 999,
+    values: u64 = 0,
+    size: u64 = 0,
+    data_page: u64 = 0,
+    dict_page: u64 = 0,
+    name_at: u64 = 0,
+    name_len: u64 = 0,
+    has_min: bool = false,
+    has_max: bool = false,
+    min: i64 = 0,
+    max: i64 = 0,
+}
+
+pub struct RowGroup { rows: u64, chunks: Vec<Chunk> }
+
+pub struct FileMeta { schema: Vec<Elem>, groups: Vec<RowGroup>, rows: u64 }
+
+/// A little-endian signed statistic of 4 or 8 bytes.
+fn read_stat(d: [u8], at: u64, len: u64, mut v: i64) -> bool {
+    if len == 4 {
+        v = std.bytes.load_u32_le(d, at).to_i32().to_i64()
+        true
+    } else if len == 8 {
+        v = std.bytes.load_i64_le(d, at)
+        true
+    } else {
+        false
+    }
+}
+
+fn parse_stats(d: [u8], mut pos: u64, mut c: Chunk) fails { Bad } {
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 5 || id == 6 {
+            let len: u64 = 0
+            let at = th_binary(d, mut pos, ty, mut len)?
+            let v: i64 = 0
+            if read_stat(d, at, len, mut v) {
+                if id == 5 {
+                    c.max = v
+                    c.has_max = true
+                } else {
+                    c.min = v
+                    c.has_min = true
+                }
+            }
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+}
+
+fn parse_column_meta(d: [u8], mut pos: u64, mut c: Chunk) fails { Bad } {
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            c.ty = th_nat(d, mut pos, ty)?
+        } else if id == 3 {
+            // path_in_schema: a flat column has exactly one part.
+            let ety: u8 = 0
+            let n = th_list(d, mut pos, ty, mut ety)?
+            for i in 0..n {
+                let len: u64 = 0
+                let at = th_binary(d, mut pos, ety, mut len)?
+                if i == 0 && n == 1 {
+                    c.name_at = at
+                    c.name_len = len
+                }
+            }
+        } else if id == 4 {
+            c.codec = th_nat(d, mut pos, ty)?
+        } else if id == 5 {
+            c.values = th_nat(d, mut pos, ty)?
+        } else if id == 7 {
+            c.size = th_nat(d, mut pos, ty)?
+        } else if id == 9 {
+            c.data_page = th_nat(d, mut pos, ty)?
+        } else if id == 11 {
+            c.dict_page = th_nat(d, mut pos, ty)?
+        } else if id == 12 && ty == T_STRUCT {
+            parse_stats(d, mut pos, mut c)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+}
+
+fn parse_chunk(d: [u8], mut pos: u64) -> Chunk fails { Bad } {
+    let c = Chunk {}
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            fail bad("column chunks in other files are not supported")
+        } else if id == 3 && ty == T_STRUCT {
+            parse_column_meta(d, mut pos, mut c)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+    c
+}
+
+fn parse_group(d: [u8], mut pos: u64) -> RowGroup fails { Bad } {
+    let chunks: Vec<Chunk> = []
+    let rows: u64 = 0
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            let ety: u8 = 0
+            let n = th_list(d, mut pos, ty, mut ety)?
+            if ety != T_STRUCT { fail corrupt() }
+            for _ in 0..n { chunks.push(parse_chunk(d, mut pos)?) }
+        } else if id == 3 {
+            rows = th_nat(d, mut pos, ty)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+    RowGroup { rows: rows, chunks: move chunks }
+}
+
+/// The logical type union: the id of the member that is set.
+fn parse_logical(d: [u8], mut pos: u64) -> u64 fails { Bad } {
+    let kind: u64 = 0
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        kind = id
+        th_skip(d, mut pos, ty, false, 0)?
+    }
+    kind
+}
+
+fn parse_elem(d: [u8], mut pos: u64) -> Elem fails { Bad } {
+    let e = Elem {}
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            e.ty = th_nat(d, mut pos, ty)?
+        } else if id == 3 {
+            e.repetition = th_nat(d, mut pos, ty)?
+        } else if id == 4 {
+            let len: u64 = 0
+            e.name_at = th_binary(d, mut pos, ty, mut len)?
+            e.name_len = len
+        } else if id == 5 {
+            e.children = th_nat(d, mut pos, ty)?
+        } else if id == 6 {
+            e.converted = th_nat(d, mut pos, ty)?
+        } else if id == 7 {
+            e.scale = th_nat(d, mut pos, ty)?
+        } else if id == 10 && ty == T_STRUCT {
+            e.logical = parse_logical(d, mut pos)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+    e
+}
+
+/// Parses a whole file's footer. Names are positions in `d`.
+pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
+    let n = d.len()
+    if n < 12 { fail bad("truncated Parquet file") }
+    if std.bytes.load_u32_le(d, 0) != 0x3152_4150 || std.bytes.load_u32_le(d, n - 4) != 0x3152_4150 {
+        fail bad("bad Parquet magic")
+    }
+    let len = std.bytes.load_u32_le(d, n - 8).to_u64()
+    if len == 0 || len > n - 12 { fail bad("bad Parquet metadata length") }
+    let f = d[n - 8 - len..n - 8]
+    let base = n - 8 - len
+    let pos: u64 = 0
+    let schema: Vec<Elem> = []
+    let groups: Vec<RowGroup> = []
+    let rows: u64 = 0
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(f, mut pos, mut id, mut ty)? {
+        if id == 2 {
+            let ety: u8 = 0
+            let count = th_list(f, mut pos, ty, mut ety)?
+            if ety != T_STRUCT { fail corrupt() }
+            for _ in 0..count {
+                let e = parse_elem(f, mut pos)?
+                e.name_at = e.name_at + base
+                schema.push(e)
+            }
+        } else if id == 3 {
+            rows = th_nat(f, mut pos, ty)?
+        } else if id == 4 {
+            let ety: u8 = 0
+            let count = th_list(f, mut pos, ty, mut ety)?
+            if ety != T_STRUCT { fail corrupt() }
+            for _ in 0..count {
+                let g = parse_group(f, mut pos)?
+                for i in 0..g.chunks.len() { g.chunks[i].name_at = g.chunks[i].name_at + base }
+                groups.push(move g)
+            }
+        } else if id == 8 {
+            fail bad("encrypted Parquet is not supported")
+        } else {
+            th_skip(f, mut pos, ty, false, 0)?
+        }
+    }
+    let sum: u64 = 0
+    for i in 0..groups.len() {
+        if groups[i].rows > MAX_ROWS - sum { fail bad("too many rows") }
+        sum = sum + groups[i].rows
+    }
+    if sum != rows { fail bad("row counts disagree") }
+    FileMeta { schema: move schema, groups: move groups, rows: rows }
+}
+
+@derive(Copy)
+pub struct Page {
+    kind: u64 = 999,
+    raw_len: u64 = 0,
+    len: u64 = 0,
+    values: u64 = 0,
+    encoding: u64 = 999,
+    def_encoding: u64 = 999,
+}
+
+/// The data page (v1) or dictionary page header inside a page header.
+fn parse_inner(d: [u8], mut pos: u64, mut p: Page, data: bool) fails { Bad } {
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            p.values = th_nat(d, mut pos, ty)?
+        } else if id == 2 {
+            p.encoding = th_nat(d, mut pos, ty)?
+        } else if id == 3 && data {
+            p.def_encoding = th_nat(d, mut pos, ty)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+}
+
+pub fn parse_page(d: [u8], mut pos: u64) -> Page fails { Bad } {
+    let p = Page {}
+    let id: u64 = 0
+    let ty: u8 = 0
+    while th_field(d, mut pos, mut id, mut ty)? {
+        if id == 1 {
+            p.kind = th_nat(d, mut pos, ty)?
+        } else if id == 2 {
+            p.raw_len = th_nat(d, mut pos, ty)?
+        } else if id == 3 {
+            p.len = th_nat(d, mut pos, ty)?
+        } else if id == 5 && ty == T_STRUCT {
+            parse_inner(d, mut pos, mut p, true)?
+        } else if id == 7 && ty == T_STRUCT {
+            parse_inner(d, mut pos, mut p, false)?
+        } else {
+            th_skip(d, mut pos, ty, false, 0)?
+        }
+    }
+    p
+}

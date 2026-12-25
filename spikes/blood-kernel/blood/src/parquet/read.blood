@@ -1,0 +1,472 @@
+namespace bkernel;
+
+/// Reads the columns a query needs from Parquet files into the column layout the kernels take.
+/// Only needed column chunks are touched (the file is mapped), and row groups whose min/max
+/// statistics rule out every row for Q6 or Q1 are skipped.
+const MAX_ROWS: u64 = 2_147_483_647
+const MAX_PAGE: u64 = 268_435_456
+const MAX_PAGE_VALUES: u64 = 67_108_864
+const MAX_BYTES: u64 = 17_179_869_184
+
+/// What a column is in the kernels' terms: BKC1 type 1 (int64), 2 (date), 3 (double),
+/// 4 (string) or 5 (one-byte string), and how it is stored in Parquet.
+@derive(Copy)
+struct Kind { ty: u8 = 0, scale: u8 = 0, physical: u64 = 0, optional: bool = false, leaf: u64 = 0 }
+
+/// Where one column goes in the output buffer, and the next row to write.
+@derive(Copy)
+struct Dest { valid_at: u64 = 0, data_at: u64 = 0, offsets_at: u64 = 0, row: u64 = 0 }
+
+/// Buffers reused from page to page.
+struct Scratch {
+    page: Vec<u8>,
+    dict: Vec<u8>,
+    dict_ends: Vec<u64>,
+    dict_nums: Vec<u64>,
+    levels: Vec<u32>,
+    index: Vec<u32>,
+    text: Vec<u8>,
+    zstd: std.compress.zstd.DecompressScratch,
+    zout: Vec<u8>,
+}
+
+pub struct Loaded { d: Vec<u8>, t: Table }
+
+fn kind_of(d: [u8], m: FileMeta, name: str, char1: bool) -> Kind fails { Bad } {
+    let want: [u8] = name
+    if m.schema.len() == 0 { fail bad("empty schema") }
+    let at: u64 = 1
+    let leaf: u64 = 0
+    for _ in 0..m.schema[0].children {
+        if at >= m.schema.len() { fail corrupt() }
+        let e = m.schema[at]
+        at = at + 1
+        if e.children == 0 {
+            if same(d[e.name_at..e.name_at + e.name_len], want) {
+                return classify(e, leaf, char1, name)?
+            }
+            leaf = leaf + 1
+        } else {
+            // Step over a nested column, counting its leaves.
+            let pending = e.children
+            while pending > 0 {
+                if at >= m.schema.len() { fail corrupt() }
+                let inner = m.schema[at]
+                at = at + 1
+                pending = pending - 1
+                if inner.children == 0 {
+                    leaf = leaf + 1
+                } else {
+                    if inner.children > m.schema.len() { fail corrupt() }
+                    pending = pending + inner.children
+                }
+            }
+        }
+    }
+    fail bad("missing column $name")
+}
+
+fn same(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        if a[i] != b[i] { return false }
+    }
+    true
+}
+
+fn classify(e: Elem, leaf: u64, char1: bool, name: str) -> Kind fails { Bad } {
+    if e.repetition > 1 { fail bad("column $name is repeated") }
+    let k = Kind { physical: e.ty, optional: e.repetition == 1, leaf: leaf }
+    // Converted types: UTF8 0, DECIMAL 5, DATE 6, INT_64 18. Logical: STRING 1, DECIMAL 5, DATE 6.
+    let decimal = e.converted == 5 || e.logical == 5
+    if (e.ty == PT_INT64 || e.ty == PT_INT32) && decimal {
+        if e.scale > 18 { fail bad("column $name has a bad scale") }
+        k.ty = 1
+        k.scale = e.scale.to_u8()
+    } else if e.ty == PT_INT64 && (e.converted == NO_TYPE || e.converted == 18) && (e.logical == 0 || e.logical == 10) {
+        k.ty = 1
+    } else if e.ty == PT_INT32 && (e.converted == 6 || e.logical == 6) {
+        k.ty = 2
+    } else if e.ty == PT_DOUBLE && e.converted == NO_TYPE {
+        k.ty = 3
+    } else if e.ty == PT_BYTE_ARRAY && (e.converted == 0 || e.logical == 1) {
+        k.ty = if char1 { 5 } else { 4 }
+    } else {
+        fail bad("column $name has an unsupported type")
+    }
+    k
+}
+
+fn width_of(ty: u8) -> u64 { if ty == 1 || ty == 3 { 8 } else if ty == 2 { 4 } else if ty == 5 { 1 } else { 0 } }
+
+/// Decompresses `src` into `s.page`, leaving `raw_len` bytes followed by at least `PAD`.
+fn decompress(src: [u8], codec: u64, raw_len: u64, mut s: Scratch) fails { Bad } {
+    if raw_len > MAX_PAGE { fail bad("page too large") }
+    let need = raw_len + PAD
+    if s.page.len() < need { s.page.resize_u8(need, 0) }
+    if codec == 1 {
+        snappy_into(src, mut s.page, raw_len)?
+    } else if codec == 0 {
+        if src.len() != raw_len { fail bad("damaged page") }
+        s.page.copy_from_slice(0, src, 0, raw_len)
+    } else if codec == 6 {
+        s.zout.clear()
+        let got = try {
+            std.compress.zstd.decompress_with_scratch_into(src, raw_len, mut s.zstd, mut s.zout)?
+        } catch {
+            _ => { fail bad("damaged Zstd page") },
+        }
+        if got != raw_len || s.zout.len() != raw_len { fail bad("damaged Zstd page") }
+        s.page.copy_from_slice(0, s.zout.view_of(), 0, raw_len)
+    } else {
+        fail bad("unsupported compression codec")
+    }
+}
+
+/// Keeps a PLAIN dictionary page: fixed width values as words, strings as end positions.
+fn load_dict(k: Kind, p: Page, mut s: Scratch) fails { Bad } {
+    if p.encoding != 0 && p.encoding != 2 { fail bad("unsupported dictionary encoding") }
+    s.dict.clear()
+    s.dict_ends.clear()
+    s.dict_nums.clear()
+    let n = p.values
+    let len = p.raw_len
+    if n > len { fail bad("damaged dictionary page") }
+    if k.physical == PT_BYTE_ARRAY {
+        let pos: u64 = 0
+        for _ in 0..n {
+            if 4 > len - pos { fail bad("damaged dictionary page") }
+            let l = std.bytes.load_u32_le(s.page.view_of(), pos).to_u64()
+            pos = pos + 4
+            if l > len - pos { fail bad("damaged dictionary page") }
+            if k.ty == 5 {
+                if l != 1 { fail bad("string is not one byte") }
+                s.dict.push(s.page[pos])
+            } else {
+                for i in 0..l { s.dict.push(s.page[pos + i]) }
+            }
+            s.dict_ends.push(s.dict.len())
+            pos = pos + l
+        }
+    } else {
+        let w: u64 = if k.physical == PT_INT32 { 4 } else { 8 }
+        if n * w != len { fail bad("damaged dictionary page") }
+        for i in 0..n {
+            if w == 4 {
+                s.dict_nums.push(std.bytes.load_u32_le(s.page.view_of(), i * 4).to_i32().to_i64().to_u64())
+            } else {
+                s.dict_nums.push(std.bytes.load_u64_le(s.page.view_of(), i * 8))
+            }
+        }
+    }
+}
+
+fn store_num(mut out: Vec<u8>, k: Kind, to: Dest, row: u64, v: u64) {
+    if k.ty == 2 {
+        std.bytes.store_u32_le_slice(mut out, to.data_at + row * 4, v.to_u32())
+    } else {
+        std.bytes.store_u64_le_slice(mut out, to.data_at + row * 8, v)
+    }
+}
+
+/// Writes `nums[index[i]]` as consecutive words from `base`.
+fn gather(index: [u32], nums: [u64], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        std.bytes.store_u64_le_slice(mut out, base + i * 8, nums[index[i].to_u64()])
+    }
+}
+
+/// The same for four byte values (dates).
+fn gather4(index: [u32], nums: [u64], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        std.bytes.store_u32_le_slice(mut out, base + i * 4, nums[index[i].to_u64()].to_u32())
+    }
+}
+
+/// The same for one byte strings.
+fn gather1(index: [u32], bytes: [u8], mut out: [u8], base: u64) {
+    for i in 0..index.len() {
+        out[base + i] = bytes[index[i].to_u64()]
+    }
+}
+
+/// One data page: definition levels, then PLAIN values or dictionary indexes.
+fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
+    let n = p.values
+    let end = p.raw_len
+    let pos: u64 = 0
+    let present = n
+    if k.optional {
+        if p.def_encoding != 3 { fail bad("unsupported definition level encoding") }
+        if 4 > end { fail bad("truncated page") }
+        let l = std.bytes.load_u32_le(s.page.view_of(), 0).to_u64()
+        if l > end - 4 { fail bad("truncated page") }
+        pos = 4
+        if s.levels.len() < n { s.levels = std.Vec.filled(n, 0u32) }
+        let _ = hybrid(s.page.view_of(), mut pos, 4 + l, 1, n, mut s.levels)?
+        pos = 4 + l
+        present = 0
+        for i in 0..n {
+            let v = s.levels[i]
+            present = present + v.to_u64()
+            out[to.valid_at + to.row + i] = v.to_u8()
+        }
+    }
+    let dictionary = p.encoding == 8 || p.encoding == 2
+    if dictionary {
+        if !has_dict { fail bad("dictionary page is missing") }
+        if present > 0 {
+            if pos >= end { fail bad("truncated page") }
+            let bits = s.page[pos].to_u64()
+            pos = pos + 1
+            if s.index.len() < present { s.index = std.Vec.filled(present, 0u32) }
+            let top = hybrid(s.page.view_of(), mut pos, end, bits, present, mut s.index)?
+            let size = if k.physical == PT_BYTE_ARRAY { s.dict_ends.len() } else { s.dict_nums.len() }
+            if top.to_u64() >= size { fail bad("dictionary index out of range") }
+        }
+    } else if p.encoding != 0 {
+        fail bad("unsupported page encoding")
+    }
+    // `v` counts present values; a NULL row keeps zero in its slot.
+    let v: u64 = 0
+    if k.physical == PT_BYTE_ARRAY && dictionary && !k.optional && k.ty == 5 {
+        gather1(s.index.view_of()[0..n], s.dict.view_of(), mut out, to.data_at + to.row)
+    } else if k.physical == PT_BYTE_ARRAY {
+        for i in 0..n {
+            let row = to.row + i
+            if !k.optional || s.levels[i] != 0 {
+                if dictionary {
+                    let x = s.index[v].to_u64()
+                    if k.ty == 5 {
+                        out[to.data_at + row] = s.dict[x]
+                    } else {
+                        let from: u64 = if x == 0 { 0 } else { s.dict_ends[x - 1] }
+                        for j in from..s.dict_ends[x] { s.text.push(s.dict[j]) }
+                    }
+                } else {
+                    if 4 > end - pos { fail bad("truncated page") }
+                    let l = std.bytes.load_u32_le(s.page.view_of(), pos).to_u64()
+                    pos = pos + 4
+                    if l > end - pos { fail bad("truncated page") }
+                    if k.ty == 5 {
+                        if l != 1 { fail bad("string is not one byte") }
+                        out[to.data_at + row] = s.page[pos]
+                    } else {
+                        for j in 0..l { s.text.push(s.page[pos + j]) }
+                    }
+                    pos = pos + l
+                }
+                v = v + 1
+            }
+            if k.ty == 4 {
+                if s.text.len() > MAX_BYTES { fail bad("too much string data") }
+                std.bytes.store_u64_le_slice(mut out, to.offsets_at + (row + 1) * 8, s.text.len())
+            }
+        }
+    } else {
+        let w: u64 = if k.physical == PT_INT32 { 4 } else { 8 }
+        if !dictionary && present * w > end - pos { fail bad("truncated page") }
+        let direct = !k.optional && w == width_of(k.ty)
+        if direct && !dictionary {
+            out.copy_from_slice(to.data_at + to.row * w, s.page.view_of(), pos, n * w)
+        } else if direct && w == 8 {
+            gather(s.index.view_of()[0..n], s.dict_nums.view_of(), mut out, to.data_at + to.row * 8)
+        } else if direct {
+            gather4(s.index.view_of()[0..n], s.dict_nums.view_of(), mut out, to.data_at + to.row * 4)
+        } else {
+            for i in 0..n {
+                if k.optional && s.levels[i] == 0 { continue }
+                let x: u64 = if dictionary {
+                    s.dict_nums[s.index[v].to_u64()]
+                } else if w == 4 {
+                    std.bytes.load_u32_le(s.page.view_of(), pos + v * 4).to_i32().to_i64().to_u64()
+                } else {
+                    std.bytes.load_u64_le(s.page.view_of(), pos + v * 8)
+                }
+                store_num(mut out, k, to, to.row + i, x)
+                v = v + 1
+            }
+        }
+    }
+    to.row = to.row + n
+}
+
+/// Every page of one column chunk, `rows` values in all.
+fn read_chunk(d: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
+    if c.ty != k.physical || c.values != rows { fail bad("column chunk disagrees with the schema") }
+    // An empty row group has chunks with no pages.
+    if rows == 0 { return }
+    let start = c.data_page
+    if c.dict_page > 0 && c.dict_page < start { start = c.dict_page }
+    if start < 4 || start > d.len() || c.size > d.len() - start { fail bad("column chunk is outside the file") }
+    let chunk = d[start..start + c.size]
+    let pos: u64 = 0
+    let left = rows
+    let has_dict = false
+    while left > 0 {
+        let p = parse_page(chunk, mut pos)?
+        if p.len > chunk.len() - pos { fail bad("truncated page") }
+        let body = chunk[pos..pos + p.len]
+        pos = pos + p.len
+        if p.kind == 0 {
+            if p.values > left || p.values == 0 || p.values > MAX_PAGE_VALUES { fail bad("page value count is wrong") }
+            decompress(body, c.codec, p.raw_len, mut s)?
+            data_page(k, p, has_dict, mut to, mut out, mut s)?
+            left = left - p.values
+        } else if p.kind == 2 {
+            decompress(body, c.codec, p.raw_len, mut s)?
+            load_dict(k, p, mut s)?
+            has_dict = true
+        } else {
+            fail bad("unsupported page type")
+        }
+    }
+}
+
+/// Which row groups a query cannot need, from integer min/max statistics. A NULL never passes a
+/// predicate, so min and max over the non-NULL values are enough.
+fn pruned(query: str, names: Vec<str>, kinds: Vec<Kind>, g: RowGroup) -> bool {
+    if query != "q6" && query != "q1" { return false }
+    for i in 0..names.len() {
+        let k = kinds[i]
+        if k.leaf >= g.chunks.len() { continue }
+        let c = g.chunks[k.leaf]
+        let date = k.ty == 2
+        let cents = k.ty == 1 && k.scale == 2
+        if names[i] == "l_shipdate" && date {
+            if query == "q6" && ((c.has_max && c.max < 8766) || (c.has_min && c.min >= 9131)) { return true }
+            if query == "q1" && c.has_min && c.min > 10471 { return true }
+        } else if query == "q6" && names[i] == "l_discount" && cents {
+            if (c.has_max && c.max < 5) || (c.has_min && c.min > 7) { return true }
+        } else if query == "q6" && names[i] == "l_quantity" && cents {
+            if c.has_min && c.min >= 2400 { return true }
+        }
+    }
+    false
+}
+
+/// The Parquet files at `path`: itself, or the `.parquet` files in that directory, by name.
+fn parquet_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let files: Vec<str> = []
+    if path.ends_with(".parquet") {
+        files.push(path.clone())
+    } else {
+        for e in std.sys.Fs.list(path)? {
+            if e.name.ends_with(".parquet") {
+                let dir = path.clone()
+                let name = e.name.clone()
+                files.push("$dir/$name")
+            }
+        }
+        files.sort()
+    }
+    if files.len() == 0 { fail bad("no Parquet files") }
+    files
+}
+
+/// Loads `names` from every file. Names in `char1` become one-byte string columns.
+pub fn load_parquet(path: str, query: str, names: Vec<str>, char1: bool) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
+    let files = parquet_files(path)?
+    // First pass: footers, types, and the rows that survive pruning.
+    let kinds: Vec<Kind> = []
+    let rows: u64 = 0
+    for f in 0..files.len() {
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[f]))?
+        defer { let _ = try map.close() }
+        let d = map.view_of()
+        let m = parse_footer(d)?
+        let here: Vec<Kind> = []
+        for i in 0..names.len() {
+            here.push(kind_of(d, m, names[i], char1 && (names[i] == "l_returnflag" || names[i] == "l_linestatus"))?)
+        }
+        if f == 0 {
+            for i in 0..names.len() { kinds.push(here[i]) }
+        } else {
+            for i in 0..names.len() {
+                if here[i].ty != kinds[i].ty || here[i].scale != kinds[i].scale { fail bad("type changed between files") }
+                // A column that is optional in any file needs validity bytes.
+                if here[i].optional { kinds[i].optional = true }
+            }
+        }
+        for g in 0..m.groups.len() {
+            if pruned(query, names, here, m.groups[g]) { continue }
+            if m.groups[g].rows > MAX_ROWS - rows { fail bad("too many rows") }
+            rows = rows + m.groups[g].rows
+        }
+    }
+    // Lay the columns out in one buffer.
+    let dests: Vec<Dest> = []
+    let size: u64 = 0
+    for i in 0..names.len() {
+        let k = kinds[i]
+        let to = Dest {}
+        if k.optional {
+            to.valid_at = size
+            size = size + rows
+        }
+        if k.ty == 4 {
+            to.offsets_at = size
+            size = size + (rows + 1) * 8
+        } else {
+            to.data_at = size
+            size = size + rows * width_of(k.ty)
+        }
+        dests.push(to)
+    }
+    if size > MAX_BYTES { fail bad("table too large") }
+    let out = std.Vec.zeroed_u8(size)
+    let texts: Vec<Vec<u8>> = []
+    let s = Scratch {
+        page: [], dict: [], dict_ends: [], dict_nums: [], levels: [], index: [], text: [],
+        zstd: std.compress.zstd.DecompressScratch.new(), zout: [],
+    }
+    // Second pass: one column at a time, so a string column's bytes stay together.
+    for i in 0..names.len() {
+        let to = dests[i]
+        s.text.clear()
+        for f in 0..files.len() {
+            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[f]))?
+            defer { let _ = try map.close() }
+            let d = map.view_of()
+            let m = parse_footer(d)?
+            let here: Vec<Kind> = []
+            for j in 0..names.len() {
+                here.push(kind_of(d, m, names[j], char1 && (names[j] == "l_returnflag" || names[j] == "l_linestatus"))?)
+            }
+            let k = here[i]
+            if k.ty != kinds[i].ty || (k.optional && !kinds[i].optional) { fail bad("file changed while reading") }
+            for g in 0..m.groups.len() {
+                if pruned(query, names, here, m.groups[g]) { continue }
+                let group_rows = m.groups[g].rows
+                if group_rows > rows - to.row { fail bad("file changed while reading") }
+                if k.leaf >= m.groups[g].chunks.len() { fail bad("row group is missing a column") }
+                let c = m.groups[g].chunks[k.leaf]
+                if !same(d[c.name_at..c.name_at + c.name_len], names[i]) { fail bad("column chunk has the wrong name") }
+                // A required column in a file, optional in another: its rows are all valid.
+                if kinds[i].optional && !k.optional {
+                    for r in 0..group_rows { out[to.valid_at + to.row + r] = 1 }
+                }
+                read_chunk(d, c, k, group_rows, mut to, mut out, mut s)?
+            }
+        }
+        if to.row != rows { fail bad("file changed while reading") }
+        let text: Vec<u8> = []
+        if kinds[i].ty == 4 { text = std.mem.replace(mut s.text, []) }
+        texts.push(move text)
+    }
+    let cols: Vec<Col> = []
+    let kept: Vec<str> = []
+    for i in 0..names.len() {
+        let k = kinds[i]
+        let to = dests[i]
+        if k.ty == 4 {
+            to.data_at = out.len()
+            let n = texts[i].len()
+            out.resize_u8(to.data_at + n, 0)
+            out.copy_from_slice(to.data_at, texts[i].view_of(), 0, n)
+        }
+        cols.push(Col { ty: k.ty, scale: k.scale, has_valid: k.optional, valid_at: to.valid_at, data_at: to.data_at, offsets_at: to.offsets_at })
+        kept.push(names[i].clone())
+    }
+    Loaded { d: move out, t: Table { rows: rows, cols: move cols, names: move kept } }
+}
