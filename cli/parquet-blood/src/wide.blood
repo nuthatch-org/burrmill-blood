@@ -1,0 +1,44 @@
+namespace bkernel;
+
+/// A two's complement 128-bit sum: Blood 0.0.22 has no i128.
+@derive(Copy)
+pub struct Wide { hi: u64 = 0, lo: u64 = 0 }
+
+@overflow(wrap)
+fn wide_add(mut w: Wide, v: u64, signed: bool) {
+    let lo = w.lo + v
+    let carry: u64 = if lo < w.lo { 1 } else { 0 }
+    let ext: u64 = if signed && v >= 0x8000_0000_0000_0000 { 0xffff_ffff_ffff_ffff } else { 0 }
+    w.lo = lo
+    w.hi = w.hi + ext + carry
+}
+
+/// Decimal text with `scale` digits after the point.
+@overflow(wrap)
+fn put_wide(mut out: std.bytes.Bytes, w: Wide, scale: u64) {
+    let hi = w.hi
+    let lo = w.lo
+    if hi >= 0x8000_0000_0000_0000 {
+        out.push_byte('-')
+        lo = (lo ^ 0xffff_ffff_ffff_ffff) + 1
+        hi = (hi ^ 0xffff_ffff_ffff_ffff) + (if lo == 0 { 1u64 } else { 0u64 })
+    }
+    let limbs: Vec<u64> = [hi >> 32, hi & 0xffff_ffff, lo >> 32, lo & 0xffff_ffff]
+    let digits: Vec<u8> = []
+    loop {
+        let rem: u64 = 0
+        let left: u64 = 0
+        for i in 0..4u64 {
+            let cur = (rem << 32) | limbs[i]
+            limbs[i] = cur / 10
+            rem = cur % 10
+            left = left | limbs[i]
+        }
+        digits.push(48 + rem.to_u8())
+        if left == 0 && digits.len() > scale { break }
+    }
+    for i in 0..digits.len() {
+        if scale > 0 && i == digits.len() - scale { out.push_byte('.') }
+        out.push_byte(digits[digits.len() - 1 - i])
+    }
+}

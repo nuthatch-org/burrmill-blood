@@ -1,0 +1,8 @@
+{
+  "what": "M1 suites rerun unchanged while adding cli/parquet-blood; burrmill comparison skipped (--no-burrmill, no binary on this machine)",
+  "machine": "Darwin 25.5.0 arm64",
+  "blood": "0.0.22 (#609f4152)",
+  "duckdb": "v2.0.1 (8d78114e90)",
+  "bkc1": {"duckdb_differential": "627/627", "property_fuzz": "10000/10000", "damaged_input": "1116/1116"},
+  "parquet": {"m1_cases": "627/627", "layout_and_pruning": "1147/1147", "fuzz": "10000/10000", "damaged_refused": "525/525", "damaged_no_trap": "5400/5400"}
+}

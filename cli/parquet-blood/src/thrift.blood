@@ -1,0 +1,126 @@
+namespace bkernel;
+
+/// The Thrift compact protocol, as far as Parquet metadata needs it. Every read is bounds
+/// checked: a damaged footer or page header is a `Bad`, never a trap.
+const T_BOOL_TRUE: u8 = 1
+const T_BOOL_FALSE: u8 = 2
+const T_I32: u8 = 5
+const T_I64: u8 = 6
+const T_BINARY: u8 = 8
+const T_LIST: u8 = 9
+const T_STRUCT: u8 = 12
+const MAX_DEPTH: u64 = 32
+
+fn corrupt() -> Bad { bad("damaged Parquet metadata") }
+
+fn th_byte(d: [u8], mut pos: u64) -> u8 fails { Bad } {
+    if pos >= d.len() { fail corrupt() }
+    let b = d[pos]
+    pos = pos + 1
+    b
+}
+
+@overflow(wrap)
+fn th_varint(d: [u8], mut pos: u64) -> u64 fails { Bad } {
+    let v: u64 = 0
+    let shift: u64 = 0
+    loop {
+        let b = th_byte(d, mut pos)?
+        v = v | ((b & 127).to_u64() << shift)
+        if b < 128 { break }
+        shift = shift + 7
+        if shift > 63 { fail corrupt() }
+    }
+    v
+}
+
+@overflow(wrap)
+fn th_zigzag(d: [u8], mut pos: u64) -> i64 fails { Bad } {
+    let u = th_varint(d, mut pos)?
+    (u >> 1).to_i64() ^ (0 - (u & 1).to_i64())
+}
+
+/// A zigzag integer that must be a size, a count or a position: 0 to 2^40.
+fn th_nat(d: [u8], mut pos: u64, ty: u8) -> u64 fails { Bad } {
+    if ty != T_I32 && ty != T_I64 { fail corrupt() }
+    let v = th_zigzag(d, mut pos)?
+    if v < 0 || v > 1_099_511_627_776 { fail corrupt() }
+    v.to_u64()
+}
+
+/// The next field of a struct: false at the stop byte. `id` carries the previous field id.
+fn th_field(d: [u8], mut pos: u64, mut id: u64, mut ty: u8) -> bool fails { Bad } {
+    let b = th_byte(d, mut pos)?
+    if b == 0 { return false }
+    ty = b & 15
+    let delta = (b >> 4).to_u64()
+    if delta != 0 {
+        if id > 100_000 { fail corrupt() }
+        id = id + delta
+    } else {
+        let x = th_zigzag(d, mut pos)?
+        if x < 0 || x > 32767 { fail corrupt() }
+        id = x.to_u64()
+    }
+    true
+}
+
+/// The position and length of a binary field, stepped over.
+fn th_binary(d: [u8], mut pos: u64, ty: u8, mut len: u64) -> u64 fails { Bad } {
+    if ty != T_BINARY { fail corrupt() }
+    len = th_varint(d, mut pos)?
+    if len > d.len() - pos { fail corrupt() }
+    let at = pos
+    pos = pos + len
+    at
+}
+
+/// A list header: the element count, with the element type in `ety`.
+fn th_list(d: [u8], mut pos: u64, ty: u8, mut ety: u8) -> u64 fails { Bad } {
+    if ty != T_LIST { fail corrupt() }
+    let b = th_byte(d, mut pos)?
+    ety = b & 15
+    let n = (b >> 4).to_u64()
+    if n == 15 { n = th_varint(d, mut pos)? }
+    // Every element takes at least one byte.
+    if n > d.len() - pos { fail corrupt() }
+    n
+}
+
+fn th_skip(d: [u8], mut pos: u64, ty: u8, in_list: bool, depth: u64) fails { Bad } {
+    if depth > MAX_DEPTH { fail corrupt() }
+    if ty == T_BOOL_TRUE || ty == T_BOOL_FALSE {
+        if in_list { let _ = th_byte(d, mut pos)? }
+    } else if ty == 3 {
+        let _ = th_byte(d, mut pos)?
+    } else if ty == 4 || ty == T_I32 || ty == T_I64 {
+        let _ = th_varint(d, mut pos)?
+    } else if ty == 7 || ty == 13 {
+        let n: u64 = if ty == 7 { 8 } else { 16 }
+        if n > d.len() - pos { fail corrupt() }
+        pos = pos + n
+    } else if ty == T_BINARY {
+        let len: u64 = 0
+        let _ = th_binary(d, mut pos, ty, mut len)?
+    } else if ty == T_LIST || ty == 10 {
+        let ety: u8 = 0
+        let n = th_list(d, mut pos, T_LIST, mut ety)?
+        for _ in 0..n { th_skip(d, mut pos, ety, true, depth + 1)? }
+    } else if ty == 11 {
+        let n = th_varint(d, mut pos)?
+        if n > d.len() - pos { fail corrupt() }
+        if n > 0 {
+            let kv = th_byte(d, mut pos)?
+            for _ in 0..n {
+                th_skip(d, mut pos, kv >> 4, true, depth + 1)?
+                th_skip(d, mut pos, kv & 15, true, depth + 1)?
+            }
+        }
+    } else if ty == T_STRUCT {
+        let id: u64 = 0
+        let ft: u8 = 0
+        while th_field(d, mut pos, mut id, mut ft)? { th_skip(d, mut pos, ft, false, depth + 1)? }
+    } else {
+        fail corrupt()
+    }
+}

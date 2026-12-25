@@ -1,0 +1,353 @@
+namespace bkernel;
+
+/// CSV to Parquet: PLAIN, uncompressed, v1 pages with CRC-32 and exact statistics, all OPTIONAL.
+struct Csv { cells: Vec<Vec<u8>>, null: Vec<bool>, width: u64 }
+
+/// RFC 4180. An unquoted empty field is NULL; `""` is the empty string.
+fn parse_csv(d: [u8]) -> Csv fails { Bad } {
+    let t = Csv { cells: [], null: [], width: 0 }
+    let n = d.len()
+    let pos: u64 = 0
+    if n >= 3 && d[0] == 0xef && d[1] == 0xbb && d[2] == 0xbf { pos = 3 }
+    let in_row: u64 = 0
+    while pos < n || in_row > 0 {
+        let cell: Vec<u8> = []
+        let quoted = pos < n && d[pos] == 34
+        if quoted {
+            pos = pos + 1
+            loop {
+                if pos >= n { fail bad("unterminated quoted field") }
+                if d[pos] == 34 {
+                    if pos + 1 < n && d[pos + 1] == 34 {
+                        pos = pos + 1
+                    } else {
+                        pos = pos + 1
+                        break
+                    }
+                }
+                cell.push(d[pos])
+                pos = pos + 1
+            }
+            if pos < n && d[pos] != 44 && d[pos] != 10 && d[pos] != 13 { fail bad("text after a closing quote") }
+        } else {
+            while pos < n && d[pos] != 44 && d[pos] != 10 && d[pos] != 13 {
+                cell.push(d[pos])
+                pos = pos + 1
+            }
+        }
+        t.null.push(!quoted && cell.len() == 0)
+        t.cells.push(move cell)
+        in_row = in_row + 1
+        if pos < n && d[pos] == 44 {
+            pos = pos + 1
+            continue
+        }
+        if pos < n && d[pos] == 13 { pos = pos + 1 }
+        if pos < n && d[pos] == 10 { pos = pos + 1 }
+        if t.width == 0 { t.width = in_row }
+        if in_row != t.width { fail bad("a CSV row has the wrong number of fields") }
+        in_row = 0
+    }
+    if t.width == 0 { fail bad("the CSV has no header row") }
+    t
+}
+
+fn parses(kind: u8, s: str) -> bool {
+    try {
+        let p = Pred { col: 0, op: 0, num: 0, text: [] }
+        let f = Field { name: "", kind: kind, physical: 0, type_len: 0, scale: 0, unit: 0, optional: true }
+        literal(f, s, mut p)?
+        true
+    } catch {
+        Bad.Msg { .. } => false,
+    }
+}
+
+/// The first of int64, double, boolean, date that reads every value, else string.
+fn infer(t: Csv, col: u64) -> u8 fails { Bad } {
+    let kinds: Vec<u8> = [K_INT, K_F64, K_BOOL, K_DATE]
+    for k in kinds {
+        let all = true
+        let any = false
+        let row: u64 = t.width
+        while all && row + col < t.cells.len() {
+            if !t.null[row + col] {
+                any = true
+                all = parses(k, utf8(t.cells[row + col].view_of())?)
+            }
+            row = row + t.width
+        }
+        if all && any { return k }
+    }
+    K_STR
+}
+
+fn kind_named(s: str) -> u8 fails { Bad } {
+    if s == "int64" { K_INT } else if s == "double" { K_F64 } else if s == "boolean" { K_BOOL }
+    else if s == "date" { K_DATE } else if s == "string" { K_STR } else { fail bad("unknown type $s") }
+}
+
+fn put_varint(mut out: std.bytes.Bytes, v: u64) {
+    let x = v
+    while x >= 128 {
+        out.push_byte((x & 127).to_u8() | 128)
+        x = x >> 7
+    }
+    out.push_byte(x.to_u8())
+}
+
+/// Thrift compact writing. `last` is the previous field id of the enclosing struct.
+fn field(mut out: std.bytes.Bytes, mut last: u64, id: u64, ty: u8) {
+    out.push_byte(((id - last).to_u8() << 4u8) | ty)
+    last = id
+}
+
+fn int(mut out: std.bytes.Bytes, mut last: u64, id: u64, ty: u8, v: i64) {
+    field(mut out, mut last, id, ty)
+    put_varint(mut out, if v >= 0 { v.to_u64() * 2 } else { (0 - (v + 1)).to_u64() * 2 + 1 })
+}
+
+fn binary(mut out: std.bytes.Bytes, mut last: u64, id: u64, v: [u8]) {
+    field(mut out, mut last, id, T_BINARY)
+    put_varint(mut out, v.len())
+    out.push_bytes(v)
+}
+
+fn list(mut out: std.bytes.Bytes, mut last: u64, id: u64, ety: u8, n: u64) {
+    field(mut out, mut last, id, T_LIST)
+    if n < 15 {
+        out.push_byte((n.to_u8() << 4u8) | ety)
+    } else {
+        out.push_byte(0xf0 | ety)
+        put_varint(mut out, n)
+    }
+}
+
+fn physical_of(kind: u8) -> i64 {
+    if kind == K_BOOL { 0 } else if kind == K_DATE { 1 } else if kind == K_INT { 2 } else if kind == K_F64 { 5 } else { 6 }
+}
+
+fn plain_value(mut out: std.bytes.Bytes, kind: u8, num: u64) {
+    if kind == K_DATE { out.push_u32_le((num & 0xffff_ffff).to_u32()) }
+    else if kind == K_BOOL { out.push_byte(num.to_u8()) }
+    else { out.push_u64_le(num) }
+}
+
+/// One column of rows `from..to`: a page appended to `file`, its ColumnMetaData to `meta`.
+fn write_chunk(t: Csv, col: u64, kind: u8, name: str, from: u64, to: u64, mut file: std.bytes.Bytes, mut meta: std.bytes.Bytes) fails { Bad } {
+    let rows = to - from
+    let levels = std.bytes.Bytes.new()
+    // Definition levels as one bit-packed run.
+    let groups = (rows + 7) / 8
+    put_varint(mut levels, groups * 2 + 1)
+    for g in 0..groups {
+        let byte: u8 = 0
+        for b in 0..8u64 {
+            let r = from + g * 8 + b
+            if r < to && !t.null[(r + 1) * t.width + col] { byte = byte | (1u8 << b.to_u8()) }
+        }
+        levels.push_byte(byte)
+    }
+    let body = std.bytes.Bytes.new()
+    body.push_u32_le(levels.len().to_u32())
+    body.push_bytes(levels.view_of())
+    let nulls: u64 = 0
+    let lo: u64 = 0
+    let hi: u64 = 0
+    let lo_text: Vec<u8> = []
+    let hi_text: Vec<u8> = []
+    let seen = false
+    let bits: u8 = 0
+    let nbits: u8 = 0
+    for r in from..to {
+        let at = (r + 1) * t.width + col
+        if t.null[at] {
+            nulls = nulls + 1
+            continue
+        }
+        let p = Pred { col: 0, op: 0, num: 0, text: [] }
+        let f = Field { name: name.clone(), kind: kind, physical: 0, type_len: 0, scale: 0, unit: 0, optional: true }
+        let s = utf8(t.cells[at].view_of())?
+        literal(f, s, mut p)?
+        if kind == K_DATE {
+            let day = p.num.cast_signed()
+            if day < -2_147_483_648 || day > 2_147_483_647 { fail bad("date out of range") }
+        }
+        if kind == K_STR {
+            body.push_u32_le(p.text.len().to_u32())
+            body.push_bytes(p.text.view_of())
+        } else if kind == K_BOOL {
+            bits = bits | (p.num.to_u8() << nbits)
+            nbits = nbits + 1
+            if nbits == 8 {
+                body.push_byte(bits)
+                bits = 0
+                nbits = 0
+            }
+        } else {
+            plain_value(mut body, kind, p.num)
+        }
+        // NaN stays out of min and max.
+        if kind == K_F64 && f64.from_bits(p.num) != f64.from_bits(p.num) { continue }
+        if !seen || value_cmp(kind, p.num, p.text.view_of(), lo, lo_text.view_of()) < 0 {
+            lo = p.num
+            lo_text = p.text.clone()
+        }
+        if !seen || value_cmp(kind, p.num, p.text.view_of(), hi, hi_text.view_of()) > 0 {
+            hi = p.num
+            hi_text = p.text.clone()
+        }
+        seen = true
+    }
+    if nbits > 0 { body.push_byte(bits) }
+    if body.len() > 268_435_456 { fail bad("page too large: use a smaller --row-group-size") }
+    // The format asks for min -0.0 and max +0.0, whichever zero was seen.
+    if kind == K_F64 && seen {
+        if f64.from_bits(lo) == 0.0 { lo = 0x8000_0000_0000_0000 }
+        if f64.from_bits(hi) == 0.0 { hi = 0 }
+    }
+
+    let offset = file.len()
+    let crc = std.hash.crc32(body.view_of())
+    let last: u64 = 0
+    int(mut file, mut last, 1, T_I32, 0)
+    int(mut file, mut last, 2, T_I32, body.len().cast_signed())
+    int(mut file, mut last, 3, T_I32, body.len().cast_signed())
+    int(mut file, mut last, 4, T_I32, crc.cast_signed().to_i64())
+    field(mut file, mut last, 5, T_STRUCT)
+    let inner: u64 = 0
+    int(mut file, mut inner, 1, T_I32, rows.cast_signed())
+    int(mut file, mut inner, 2, T_I32, 0)
+    int(mut file, mut inner, 3, T_I32, 3)
+    int(mut file, mut inner, 4, T_I32, 3)
+    file.push_byte(0)
+    file.push_byte(0)
+    file.push_bytes(body.view_of())
+    let size = file.len() - offset
+
+    // ColumnChunk { file_offset, meta_data }
+    let outer: u64 = 0
+    int(mut meta, mut outer, 2, T_I64, offset.cast_signed())
+    field(mut meta, mut outer, 3, T_STRUCT)
+    let m: u64 = 0
+    int(mut meta, mut m, 1, T_I32, physical_of(kind))
+    list(mut meta, mut m, 2, T_I32, 2)
+    meta.push_byte(0)
+    meta.push_byte(6)
+    list(mut meta, mut m, 3, T_BINARY, 1)
+    let name_bytes = std.bytes.of_str(name)
+    put_varint(mut meta, name_bytes.len())
+    meta.push_bytes(name_bytes.view_of())
+    int(mut meta, mut m, 4, T_I32, 0)
+    int(mut meta, mut m, 5, T_I64, rows.cast_signed())
+    int(mut meta, mut m, 6, T_I64, size.cast_signed())
+    int(mut meta, mut m, 7, T_I64, size.cast_signed())
+    int(mut meta, mut m, 9, T_I64, offset.cast_signed())
+    field(mut meta, mut m, 12, T_STRUCT)
+    let s: u64 = 0
+    int(mut meta, mut s, 3, T_I64, nulls.cast_signed())
+    if seen {
+        let max = std.bytes.Bytes.new()
+        let min = std.bytes.Bytes.new()
+        if kind == K_STR {
+            max.push_bytes(hi_text.view_of())
+            min.push_bytes(lo_text.view_of())
+        } else {
+            plain_value(mut max, kind, hi)
+            plain_value(mut min, kind, lo)
+        }
+        binary(mut meta, mut s, 5, max.view_of())
+        binary(mut meta, mut s, 6, min.view_of())
+    }
+    meta.push_byte(0)
+    meta.push_byte(0)
+    meta.push_byte(0)
+}
+
+pub fn csv_to_parquet(d: [u8], types: str, group_size: u64) -> Vec<u8> fails { Bad } {
+    let t = parse_csv(d)?
+    let w = t.width
+    let names: Vec<str> = []
+    for c in 0..w {
+        let name = utf8(t.cells[c].view_of())?
+        if name == "" { fail bad("empty column name") }
+        for n in names {
+            if n == name { fail bad("duplicate column $name") }
+        }
+        names.push(move name)
+    }
+    let kinds = std.Vec.filled(w, K_NONE)
+    if types != "" {
+        for spec in types.split(",") {
+            let parts = spec.split(":")
+            if parts.len() != 2 { fail bad("--types is name:type,...") }
+            let found = false
+            for c in 0..w {
+                if names[c] == parts[0] {
+                    kinds[c] = kind_named(parts[1])?
+                    found = true
+                }
+            }
+            if !found {
+                let missing = parts[0].clone()
+                fail bad("no column $missing")
+            }
+        }
+    }
+    for c in 0..w {
+        if kinds[c] == K_NONE { kinds[c] = infer(t, c)? }
+    }
+
+    let rows = t.cells.len() / w - 1
+    let file = std.bytes.Bytes.new()
+    file.push_str("PAR1")
+    let ngroups = (rows + group_size - 1) / group_size
+    let groups = std.bytes.Bytes.new()
+    for g in 0..ngroups {
+        let from = g * group_size
+        let to = std.num.min(from + group_size, rows)
+        let start = file.len()
+        let last: u64 = 0
+        list(mut groups, mut last, 1, T_STRUCT, w)
+        for c in 0..w { write_chunk(t, c, kinds[c], names[c], from, to, mut file, mut groups)? }
+        int(mut groups, mut last, 2, T_I64, (file.len() - start).cast_signed())
+        int(mut groups, mut last, 3, T_I64, (to - from).cast_signed())
+        groups.push_byte(0)
+    }
+
+    let meta = std.bytes.Bytes.new()
+    let last: u64 = 0
+    int(mut meta, mut last, 1, T_I32, 1)
+    list(mut meta, mut last, 2, T_STRUCT, w + 1)
+    let root: u64 = 0
+    let schema = std.bytes.of_str("schema")
+    binary(mut meta, mut root, 4, schema.view_of())
+    int(mut meta, mut root, 5, T_I32, w.cast_signed())
+    meta.push_byte(0)
+    for c in 0..w {
+        let e: u64 = 0
+        int(mut meta, mut e, 1, T_I32, physical_of(kinds[c]))
+        int(mut meta, mut e, 3, T_I32, 1)
+        let name = std.bytes.of_str(names[c])
+        binary(mut meta, mut e, 4, name.view_of())
+        // converted_type: UTF8 or DATE.
+        if kinds[c] == K_STR { int(mut meta, mut e, 6, T_I32, 0) }
+        if kinds[c] == K_DATE { int(mut meta, mut e, 6, T_I32, 6) }
+        meta.push_byte(0)
+    }
+    int(mut meta, mut last, 3, T_I64, rows.cast_signed())
+    list(mut meta, mut last, 4, T_STRUCT, ngroups)
+    meta.push_bytes(groups.view_of())
+    // column_orders: TypeDefinedOrder for each, without which readers ignore min_value and max_value.
+    list(mut meta, mut last, 7, T_STRUCT, w)
+    for _ in 0..w {
+        meta.push_byte(0x1c)
+        meta.push_byte(0)
+        meta.push_byte(0)
+    }
+    meta.push_byte(0)
+    file.push_bytes(meta.view_of())
+    file.push_u32_le(meta.len().to_u32())
+    file.push_str("PAR1")
+    std.bytes.Bytes.into_vec(move file)
+}

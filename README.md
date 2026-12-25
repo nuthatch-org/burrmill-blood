@@ -45,6 +45,12 @@ On real data, Q6 (1 row) and Q1 (4 rows) match DuckDB over Parquet exactly on SF
 
 Full results, cold rows, SF1, memory, and the "What isn't proven" section: [`spikes/blood-kernel/BENCHMARK.md`](spikes/blood-kernel/BENCHMARK.md). Demo clip: [`spikes/blood-kernel/demo/blood-kernel-demo.mp4`](spikes/blood-kernel/demo/blood-kernel-demo.mp4) (24.6 s; versions and Q6 answers run live, parity and benchmark screens show recorded receipts and say so).
 
+## parquet-blood CLI
+
+[`cli/parquet-blood/`](cli/parquet-blood/) inspects, prints, filters and aggregates flat Parquet files and converts CSV to Parquet, in Blood.
+
+**Against DuckDB 2.0.1 and PyArrow 27.0.0: rows 149/149 each; filters 396/396; aggregates 172/172; pruning 480/480; property/fuzz 10000/10000; structural damage 601/601 refused cleanly; byte damage 6000/6000 without a trap or hang.** Measured on macOS arm64; not benchmarked. Details and limits: [its README](cli/parquet-blood/README.md).
+
 ## Reproduce M1
 
 ```sh

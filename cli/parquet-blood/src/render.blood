@@ -1,0 +1,123 @@
+namespace bkernel;
+
+fn hex_digit(v: u64) -> u8 { if v < 10 { 48 + v.to_u8() } else { 87 + v.to_u8() } }
+
+fn put_hex(mut out: std.bytes.Bytes, v: u64, digits: u64) {
+    for i in 0..digits { out.push_byte(hex_digit((v >> ((digits - 1 - i) * 4)) & 15)) }
+}
+
+/// A JSON string. Input is UTF-8, so bytes from 0x80 pass through.
+fn put_string(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte(34)
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == 34 || b == 92 {
+            out.push_byte(92)
+            out.push_byte(b)
+        } else if b == 10 {
+            out.push_str("\\n")
+        } else if b < 32 {
+            out.push_str("\\u00")
+            put_hex(mut out, b.to_u64(), 2)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte(34)
+}
+
+fn put_name(mut out: std.bytes.Bytes, name: str) {
+    let v = std.bytes.of_str(name)
+    put_string(mut out, v.view_of())
+}
+
+fn put_padded(mut out: std.bytes.Bytes, v: u64, width: u64) {
+    let limit: u64 = 1
+    for _ in 1..width { limit = limit * 10 }
+    while limit > 1 && v < limit {
+        out.push_byte(48)
+        limit = limit / 10
+    }
+    out.push_u64(v)
+}
+
+/// Proleptic Gregorian date of a day count from 1970-01-01.
+fn put_date(mut out: std.bytes.Bytes, days: i64) {
+    let z = days + 719468
+    let era = (if z >= 0 { z } else { z - 146096 }) / 146097
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = yoe + era * 400 + (if m <= 2 { 1i64 } else { 0i64 })
+    if y < 0 || y > 9999 { out.push_i64(y) } else { put_padded(mut out, y.to_u64(), 4) }
+    out.push_byte('-')
+    put_padded(mut out, m.to_u64(), 2)
+    out.push_byte('-')
+    put_padded(mut out, d.to_u64(), 2)
+}
+
+fn put_float(mut out: std.bytes.Bytes, bits: u64, narrow: bool, raw: bool) {
+    if raw {
+        out.push_str(if narrow { "\"f32:" } else { "\"f64:" })
+        put_hex(mut out, bits, if narrow { 8u64 } else { 16u64 })
+        out.push_byte(34)
+        return
+    }
+    let x = if narrow { f32.from_bits(bits.to_u32()).to_f64() } else { f64.from_bits(bits) }
+    if x != x {
+        out.push_str("NaN")
+    } else if x == std.f64.INFINITY {
+        out.push_str("Infinity")
+    } else if x == std.f64.NEG_INFINITY {
+        out.push_str("-Infinity")
+    } else {
+        let s = "$x"
+        out.push_str(s)
+    }
+}
+
+/// One non-NULL value. `num` serves fixed width kinds, `text` strings and binary.
+fn put_value(mut out: std.bytes.Bytes, f: Field, num: u64, text: [u8], raw: bool) {
+    let k = f.kind
+    if k == K_STR {
+        put_string(mut out, text)
+    } else if k == K_BIN {
+        out.push_str("\"0x")
+        for i in 0..text.len() { put_hex(mut out, text[i].to_u64(), 2) }
+        out.push_byte(34)
+    } else if k == K_BOOL {
+        out.push_str(if num != 0 { "true" } else { "false" })
+    } else if k == K_INT {
+        out.push_i64(num.cast_signed())
+    } else if k == K_UINT {
+        out.push_u64(num)
+    } else if k == K_F32 || k == K_F64 {
+        put_float(mut out, num, k == K_F32, raw)
+    } else if k == K_DEC {
+        out.push_byte(34)
+        let w = Wide {}
+        wide_add(mut w, num, true)
+        put_wide(mut out, w, f.scale)
+        out.push_byte(34)
+    } else if k == K_DATE {
+        out.push_byte(34)
+        put_date(mut out, num.cast_signed())
+        out.push_byte(34)
+    } else {
+        // Timestamps: the stored integer, in the column's unit (see inspect).
+        out.push_i64(num.cast_signed())
+    }
+}
+
+fn put_cell(mut out: std.bytes.Bytes, f: Field, c: Column, row: u64, raw: bool) {
+    if c.valid[row] == 0 {
+        out.push_str("null")
+    } else if is_text(f.kind) {
+        put_value(mut out, f, 0, span(c, row), raw)
+    } else {
+        put_value(mut out, f, c.nums[row], c.bytes.view_of(), raw)
+    }
+}
