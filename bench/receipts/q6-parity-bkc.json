@@ -1,0 +1,75 @@
+{
+ "seed": 20261224,
+ "fuzz_seed": 20261225,
+ "flips_per_file": 300,
+ "categories": {
+  "0": {
+   "name": "TPC-H shaped happy path and predicate boundaries",
+   "cases": 51,
+   "passed": 51,
+   "both_error": 0,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "1": {
+   "name": "NULLs",
+   "cases": 36,
+   "passed": 36,
+   "both_error": 0,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "2": {
+   "name": "empty, single-row and batch boundaries",
+   "cases": 99,
+   "passed": 99,
+   "both_error": 0,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "3": {
+   "name": "high-cardinality and skewed keys",
+   "cases": 18,
+   "passed": 18,
+   "both_error": 0,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "4": {
+   "name": "numeric boundaries, NaN, overflow",
+   "cases": 389,
+   "passed": 389,
+   "both_error": 14,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "5": {
+   "name": "string edge cases",
+   "cases": 34,
+   "passed": 34,
+   "both_error": 0,
+   "burrmill_cases": 0,
+   "burrmill_passed": 0
+  },
+  "6": {
+   "name": "damaged input",
+   "cases": 1116,
+   "passed": 1116
+  }
+ },
+ "totals": {
+  "duckdb_cases": 627,
+  "duckdb_passed": 627,
+  "damaged_cases": 1116,
+  "damaged_passed": 1116,
+  "fuzz_cases": 10000,
+  "fuzz_passed": 10000,
+  "fuzz_both_error": 95,
+  "burrmill_cases": 0,
+  "burrmill_passed": 0
+ },
+ "failures": [],
+ "burrmill_failure_kinds": {},
+ "burrmill_failures": [],
+ "seconds": 544.8
+}

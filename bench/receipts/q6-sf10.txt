@@ -1,0 +1,43 @@
+DuckDB differential 627/627, fuzz 10000/10000, damaged 1116/1116 (BKC1)
+Parquet: m1_cases_from_parquet 627/627, layout_and_pruning 1147/1147, fuzz_from_parquet 10000/10000, damaged_refused 525/525, damaged_no_trap 5400/5400
+TPC-H SF10, ms, n=10, Apple M5 Pro arm64, 48 GiB, macOS 26.5.1, load 11.4 before, 5.7 after; blood 0.0.22 (#609f4152, store vintage #97d9c993); DuckDB v2.0.1 (Cyanoptera) 8d78114e90
+
+Q6
+engine                         cold med (min-max)   warm med (min-max)    cpu c/w  RSS MiB  wrong
+blood base t1                      942 (910-1160)        552 (544-562)    609/550       12  0/20
+blood late only t1                 910 (830-1030)        460 (455-464)    517/458       10  0/20
+blood read-ahead only t1            577 (569-917)        555 (550-578)    643/602       18  0/20
+blood new t1                        492 (471-768)        462 (457-468)    550/507       12  0/20
+blood base BKC1 t1                  581 (525-680)        283 (282-290)    346/282     1604  0/20
+blood new BKC1 t1                   424 (411-459)        378 (370-409)    420/373     1604  0/20
+duckdb parquet t1                   563 (533-579)        541 (531-780)    640/615       78  0/20
+duckdb native t1                    487 (463-660)        202 (197-338)    243/203      502  0/20
+blood base t8                       166 (160-197)           90 (88-97)    698/651       89  0/20
+blood late only t8                  152 (147-182)          73 (71-109)    574/523       43  0/20
+blood read-ahead only t8            115 (112-128)          96 (94-135)    870/803      104  0/20
+blood new t8                          98 (95-108)           78 (76-97)    702/658       62  0/20
+blood base BKC1 t8                  375 (349-561)        112 (111-158)    382/322     1604  0/20
+blood new BKC1 t8                   251 (239-288)        205 (200-345)    455/413     2628  0/20
+duckdb parquet t8                   124 (121-128)        114 (112-119)    865/803      179  0/20
+duckdb native t8                    118 (111-135)           66 (64-71)    304/299      505  0/20
+blood base serial                1098 (1006-1254)        640 (624-680)    710/633     1610  0/20
+blood new serial                 1053 (1016-1314)        640 (627-688)    699/634     1611  0/20
+
+Q1
+engine                         cold med (min-max)   warm med (min-max)    cpu c/w  RSS MiB  wrong
+blood base t1                    1202 (1186-1379)        841 (827-865)    880/839       13  0/20
+blood read-ahead only t1            854 (841-957)        840 (834-854)    908/881       20  0/20
+blood new t1                        854 (843-879)        842 (825-852)    909/885       20  0/20
+blood base BKC1 t1                  805 (799-830)        481 (479-484)    540/479     2176  0/20
+blood new BKC1 t1                   758 (749-802)        771 (718-836)    749/765     5249  0/20
+duckdb parquet t1                1400 (1391-1488)     1420 (1398-1457)  1471/1482      509  0/20
+duckdb native t1                    881 (876-906)        588 (585-612)    613/586      509  20/20
+blood base t8                       210 (208-216)        130 (126-134)    984/974      106  0/20
+blood read-ahead only t8            146 (145-149)        132 (129-137)  1127/1095      121  0/20
+blood new t8                        146 (143-148)        133 (129-138)  1127/1103      122  0/20
+blood base BKC1 t8                  460 (455-464)        136 (136-146)    570/510     2179  0/20
+blood new BKC1 t8                   414 (409-730)        410 (373-452)    779/807     4739  0/20
+duckdb parquet t8                   267 (262-322)        264 (256-273)  1966/1957      684  0/20
+duckdb native t8                    180 (174-198)        141 (138-146)    864/889      515  20/20
+blood base serial                1435 (1408-1475)       991 (954-1046)    986/983     2183  0/20
+blood new serial                 1440 (1417-1492)       988 (949-1429)    990/983     2183  0/20

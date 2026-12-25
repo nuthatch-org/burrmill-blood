@@ -1,0 +1,107 @@
+{
+ "machine": "Darwin arm64",
+ "blood": "blood 0.0.22 (#609f4152, store vintage #97d9c993)",
+ "duckdb": "v2.0.1 (Cyanoptera) 8d78114e90",
+ "configs": [
+  {
+   "threads": 1,
+   "morsel": 7,
+   "ok": true,
+   "totals": {
+    "duckdb_cases": 627,
+    "duckdb_passed": 627,
+    "damaged_cases": 1116,
+    "damaged_passed": 1116,
+    "fuzz_cases": 10000,
+    "fuzz_passed": 10000,
+    "fuzz_both_error": 95,
+    "burrmill_cases": 0,
+    "burrmill_passed": 0
+   },
+   "failures": [],
+   "identical_to_serial": {
+    "calls": 11746,
+    "identical": 11746,
+    "differences": []
+   }
+  },
+  {
+   "threads": 4,
+   "morsel": 1,
+   "ok": true,
+   "totals": {
+    "duckdb_cases": 627,
+    "duckdb_passed": 627,
+    "damaged_cases": 1116,
+    "damaged_passed": 1116,
+    "fuzz_cases": 10000,
+    "fuzz_passed": 10000,
+    "fuzz_both_error": 95,
+    "burrmill_cases": 0,
+    "burrmill_passed": 0
+   },
+   "failures": [],
+   "identical_to_serial": {
+    "calls": 11746,
+    "identical": 11746,
+    "differences": []
+   }
+  },
+  {
+   "threads": 8,
+   "morsel": 7,
+   "ok": true,
+   "totals": {
+    "duckdb_cases": 627,
+    "duckdb_passed": 627,
+    "damaged_cases": 1116,
+    "damaged_passed": 1116,
+    "fuzz_cases": 10000,
+    "fuzz_passed": 10000,
+    "fuzz_both_error": 95,
+    "burrmill_cases": 0,
+    "burrmill_passed": 0
+   },
+   "failures": [],
+   "identical_to_serial": {
+    "calls": 11746,
+    "identical": 11746,
+    "differences": []
+   }
+  },
+  {
+   "threads": 8,
+   "morsel": 122880,
+   "ok": true,
+   "totals": {
+    "duckdb_cases": 627,
+    "duckdb_passed": 627,
+    "damaged_cases": 1116,
+    "damaged_passed": 1116,
+    "fuzz_cases": 10000,
+    "fuzz_passed": 10000,
+    "fuzz_both_error": 95,
+    "burrmill_cases": 0,
+    "burrmill_passed": 0
+   },
+   "failures": [],
+   "identical_to_serial": {
+    "calls": 11746,
+    "identical": 11746,
+    "differences": []
+   }
+  }
+ ],
+ "scheduling": {
+  "grouped": {
+   "runs": 100,
+   "identical": 100,
+   "serial_exit": 0
+  },
+  "q1 overflow": {
+   "runs": 100,
+   "identical": 100,
+   "serial_exit": 2
+  }
+ }
+}

@@ -1,0 +1,16 @@
+{
+ "seed": 20261225,
+ "duckdb": {
+  "cases": 1500,
+  "passed": 1500,
+  "errors_both": 16,
+  "nulls": 609
+ },
+ "damaged": {
+  "cases": 3000,
+  "same_as_serial": 3000,
+  "refused": 1989,
+  "signals": 0
+ },
+ "failures": 0
+}
