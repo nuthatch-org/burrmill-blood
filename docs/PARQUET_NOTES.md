@@ -1,5 +1,7 @@
 # Parquet input for the Blood kernel
 
+A record of its own change. File reading, threading, CRC checks and the current numbers are in `INTEGRATION_NOTES.md`.
+
 The kernel in `spikes/blood-kernel/` can now read the same `.parquet` files DuckDB reads, with no
 conversion step. Pass a `.parquet` file or a directory of them where a BKC1 file went:
 

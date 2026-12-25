@@ -181,16 +181,19 @@ fn parse_elem(d: [u8], mut pos: u64) -> Elem fails { Bad } {
 }
 
 /// Parses a whole file's footer. Names are positions in `d`.
-pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
-    let n = d.len()
+/// Where the metadata sits in a file of `n` bytes, from its first four and last eight.
+pub fn footer_span(n: u64, head: [u8], tail: [u8]) -> ByteRange fails { Bad } {
     if n < 12 { fail bad("truncated Parquet file") }
-    if std.bytes.load_u32_le(d, 0) != 0x3152_4150 || std.bytes.load_u32_le(d, n - 4) != 0x3152_4150 {
+    if std.bytes.load_u32_le(head, 0) != 0x3152_4150 || std.bytes.load_u32_le(tail, 4) != 0x3152_4150 {
         fail bad("bad Parquet magic")
     }
-    let len = std.bytes.load_u32_le(d, n - 8).to_u64()
+    let len = std.bytes.load_u32_le(tail, 0).to_u64()
     if len == 0 || len > n - 12 { fail bad("bad Parquet metadata length") }
-    let f = d[n - 8 - len..n - 8]
-    let base = n - 8 - len
+    ByteRange { at: n - 8 - len, len: len }
+}
+
+/// Parses the metadata bytes. Name positions are relative to `f`.
+pub fn parse_footer(f: [u8]) -> FileMeta fails { Bad } {
     let pos: u64 = 0
     let schema: Vec<Elem> = []
     let groups: Vec<RowGroup> = []
@@ -204,7 +207,6 @@ pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
             if ety != T_STRUCT { fail corrupt() }
             for _ in 0..count {
                 let e = parse_elem(f, mut pos)?
-                e.name_at = e.name_at + base
                 schema.push(e)
             }
         } else if id == 3 {
@@ -215,7 +217,6 @@ pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
             if ety != T_STRUCT { fail corrupt() }
             for _ in 0..count {
                 let g = parse_group(f, mut pos)?
-                for i in 0..g.chunks.len() { g.chunks[i].name_at = g.chunks[i].name_at + base }
                 groups.push(move g)
             }
         } else if id == 8 {
@@ -234,6 +235,9 @@ pub fn parse_footer(d: [u8]) -> FileMeta fails { Bad } {
 }
 
 @derive(Copy)
+pub struct ByteRange { at: u64 = 0, len: u64 = 0 }
+
+@derive(Copy)
 pub struct Page {
     kind: u64 = 999,
     raw_len: u64 = 0,
@@ -241,6 +245,8 @@ pub struct Page {
     values: u64 = 0,
     encoding: u64 = 999,
     def_encoding: u64 = 999,
+    has_crc: bool = false,
+    crc: u32 = 0,
 }
 
 /// The data page (v1) or dictionary page header inside a page header.
@@ -271,6 +277,12 @@ pub fn parse_page(d: [u8], mut pos: u64) -> Page fails { Bad } {
             p.raw_len = th_nat(d, mut pos, ty)?
         } else if id == 3 {
             p.len = th_nat(d, mut pos, ty)?
+        } else if id == 4 {
+            if ty != T_I32 { fail bad("damaged page header") }
+            let v = th_zigzag(d, mut pos)?
+            if v < -2_147_483_648 || v > 2_147_483_647 { fail bad("damaged page header") }
+            p.crc = (if v < 0 { v + 4_294_967_296 } else { v }).to_u32()
+            p.has_crc = true
         } else if id == 5 && ty == T_STRUCT {
             parse_inner(d, mut pos, mut p, true)?
         } else if id == 7 && ty == T_STRUCT {

@@ -1,5 +1,7 @@
 # Morsel-driven execution in Blood
 
+A record of its own change. File reading, threading, CRC checks and the current numbers are in `INTEGRATION_NOTES.md`.
+
 `burrmill-blood q6|q1 FILE --threads N [--morsel ROWS]`. Without `--threads` the M1 kernel runs as before.
 
 ## Verdict

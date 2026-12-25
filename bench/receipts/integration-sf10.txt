@@ -1,0 +1,29 @@
+Correctness first (passed/cases, serial and 1, 4, 8 threads byte-identical):
+  bkc: DuckDB differential 627/627, fuzz 10000/10000, damaged 1116/1116
+  parquet: m1_cases_from_parquet 627/627, layout_and_pruning 1147/1147, fuzz_from_parquet 10000/10000, damaged_refused 525/525, damaged_no_trap 5400/5400
+TPC-H SF10, n=10, Apple M5 Pro arm64, 18 CPUs {'Super': 6, 'Performance': 12}, 48 GiB, macOS 26.5.1, load 2.2 before, 3.8 after
+blood 0.0.22 (#609f4152, store vintage #97d9c993); DuckDB v2.0.1 (Cyanoptera) 8d78114e90
+
+Q6
+engine                      thr   cold ms med (min-max)   warm ms med (min-max)  RSS MiB   load kernel  wrong
+blood main 74f441d serial     1        1439 (1433-1502)           707 (702-730)     1632    579    106  0/20
+blood serial                  1           981 (971-983)           632 (626-644)     1610    565     44  0/20
+blood t1                      1           883 (876-889)           537 (530-543)       12      2    533  0/20
+blood t8                      8           160 (156-161)              88 (87-89)       89      2     82  0/20
+duckdb parquet t1             1           520 (512-530)           511 (499-515)       57      -      -  0/20
+duckdb parquet t8             8           120 (117-120)           109 (108-111)      177      -      -  0/20
+duckdb native t1              1           459 (440-462)           196 (195-197)      501      -      -  0/20
+duckdb native t8              8           105 (105-107)              66 (64-67)      504      -      -  0/20
+cold runs: at most 0.0% of input pages resident after eviction
+
+Q1
+engine                      thr   cold ms med (min-max)   warm ms med (min-max)  RSS MiB   load kernel  wrong
+blood main 74f441d serial     1        2040 (1955-2058)        1251 (1237-1263)     2182    805    418  0/20
+blood serial                  1        1441 (1426-1466)           964 (958-969)     2183    778    158  0/20
+blood t1                      1        1190 (1183-1203)           830 (819-853)       13      2    825  0/20
+blood t8                      8           212 (209-214)           128 (126-130)      107      2    121  0/20
+duckdb parquet t1             1        1391 (1382-1422)        1381 (1375-1418)      499      -      -  0/20
+duckdb parquet t8             8           266 (263-274)           252 (250-256)      695      -      -  0/20
+duckdb native t1              1           868 (864-876)           585 (580-595)      508      -      -  20/20
+duckdb native t8              8           171 (169-173)           134 (131-137)      513      -      -  20/20
+cold runs: at most 0.0% of input pages resident after eviction

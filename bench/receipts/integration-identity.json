@@ -1,0 +1,47 @@
+{
+ "seed": 20261225,
+ "identity_serial_vs_threads_1_4_8": {
+  "bkc_suite": {
+   "invocations": 11746,
+   "mismatches": 0
+  },
+  "parquet_suite": {
+   "invocations": 17708,
+   "mismatches": 0
+  },
+  "block_path": {
+   "invocations": 412,
+   "mismatches": 0
+  }
+ },
+ "block_path_duckdb": {
+  "passed": 412,
+  "cases": 412
+ },
+ "parallel_parity_bkc": [
+  {
+   "setting": "1:7",
+   "identical": 11746,
+   "cases": 11746
+  },
+  {
+   "setting": "4:1",
+   "identical": 11746,
+   "cases": 11746
+  },
+  {
+   "setting": "8:7",
+   "identical": 11746,
+   "cases": 11746
+  },
+  {
+   "setting": "8:122880",
+   "identical": 11746,
+   "cases": 11746
+  }
+ ],
+ "scheduling": {
+  "grouped": "100/100",
+  "q1_overflow": "100/100"
+ }
+}

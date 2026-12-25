@@ -4,7 +4,7 @@ import csv, io, math, os, struct, subprocess
 HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(HERE, "build")
 DUCKDB = os.environ.get("DUCKDB", os.path.expanduser("~/orchestra/cargo-target/burrmill/duckdb-2.0.1/duckdb"))
-BLOOD_KERNEL = os.path.join(BUILD, "burrmill-blood")
+BLOOD_KERNEL = os.environ.get("BLOOD_KERNEL", os.path.join(BUILD, "burrmill-blood"))
 BURRMILL = os.path.join(BUILD, "burrmill")
 CONVERT = os.path.join(BUILD, "bkc-convert")
 NULL = "\\N"

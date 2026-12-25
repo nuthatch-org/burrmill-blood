@@ -1,8 +1,8 @@
 namespace bkernel;
 
-/// Reads the columns a query needs from Parquet files into the column layout the kernels take.
-/// Only needed column chunks are touched (the file is mapped), and row groups whose min/max
-/// statistics rule out every row for Q6 or Q1 are skipped.
+/// Decodes Parquet column chunks into the column layout the kernels take. Nothing here touches a
+/// file: the caller reads the bytes (open.blood). Row groups whose min/max statistics rule out
+/// every row for Q6 or Q1 are skipped.
 const MAX_ROWS: u64 = 2_147_483_647
 const MAX_PAGE: u64 = 268_435_456
 const MAX_PAGE_VALUES: u64 = 67_108_864
@@ -11,14 +11,14 @@ const MAX_BYTES: u64 = 17_179_869_184
 /// What a column is in the kernels' terms: BKC1 type 1 (int64), 2 (date), 3 (double),
 /// 4 (string) or 5 (one-byte string), and how it is stored in Parquet.
 @derive(Copy)
-struct Kind { ty: u8 = 0, scale: u8 = 0, physical: u64 = 0, optional: bool = false, leaf: u64 = 0 }
+pub struct Kind { ty: u8 = 0, scale: u8 = 0, physical: u64 = 0, optional: bool = false, leaf: u64 = 0 }
 
 /// Where one column goes in the output buffer, and the next row to write.
 @derive(Copy)
-struct Dest { valid_at: u64 = 0, data_at: u64 = 0, offsets_at: u64 = 0, row: u64 = 0 }
+pub struct Dest { valid_at: u64 = 0, data_at: u64 = 0, offsets_at: u64 = 0, row: u64 = 0 }
 
 /// Buffers reused from page to page.
-struct Scratch {
+pub struct Scratch {
     page: Vec<u8>,
     dict: Vec<u8>,
     dict_ends: Vec<u64>,
@@ -291,15 +291,19 @@ fn data_page(k: Kind, p: Page, has_dict: bool, mut to: Dest, mut out: Vec<u8>, m
     to.row = to.row + n
 }
 
-/// Every page of one column chunk, `rows` values in all.
-fn read_chunk(d: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
+/// The bytes of one column chunk within a file of `file_len` bytes.
+fn chunk_span(c: Chunk, k: Kind, rows: u64, file_len: u64) -> ByteRange fails { Bad } {
     if c.ty != k.physical || c.values != rows { fail bad("column chunk disagrees with the schema") }
     // An empty row group has chunks with no pages.
-    if rows == 0 { return }
+    if rows == 0 { return ByteRange {} }
     let start = c.data_page
     if c.dict_page > 0 && c.dict_page < start { start = c.dict_page }
-    if start < 4 || start > d.len() || c.size > d.len() - start { fail bad("column chunk is outside the file") }
-    let chunk = d[start..start + c.size]
+    if start < 4 || start > file_len || c.size > file_len - start { fail bad("column chunk is outside the file") }
+    ByteRange { at: start, len: c.size }
+}
+
+/// Every page of one column chunk, `rows` values in all.
+fn read_chunk(chunk: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
     let pos: u64 = 0
     let left = rows
     let has_dict = false
@@ -308,6 +312,8 @@ fn read_chunk(d: [u8], c: Chunk, k: Kind, rows: u64, mut to: Dest, mut out: Vec<
         if p.len > chunk.len() - pos { fail bad("truncated page") }
         let body = chunk[pos..pos + p.len]
         pos = pos + p.len
+        // The CRC is optional in the format; a page without one cannot be checked.
+        if p.has_crc && std.hash.crc32(body) != p.crc { fail bad("page checksum mismatch") }
         if p.kind == 0 {
             if p.values > left || p.values == 0 || p.values > MAX_PAGE_VALUES { fail bad("page value count is wrong") }
             decompress(body, c.codec, p.raw_len, mut s)?
@@ -345,59 +351,51 @@ fn pruned(query: str, names: Vec<str>, kinds: Vec<Kind>, g: RowGroup) -> bool {
     false
 }
 
-/// The Parquet files at `path`: itself, or the `.parquet` files in that directory, by name.
-fn parquet_files(path: str) -> Vec<str> needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
-    let files: Vec<str> = []
-    if path.ends_with(".parquet") {
-        files.push(path.clone())
-    } else {
-        for e in std.sys.Fs.list(path)? {
-            if e.name.ends_with(".parquet") {
-                let dir = path.clone()
-                let name = e.name.clone()
-                files.push("$dir/$name")
-            }
-        }
-        files.sort()
+pub struct FileInfo { path: str, len: u64, meta_bytes: Vec<u8>, meta: FileMeta, kinds: Vec<Kind> }
+
+/// Every file's footer, the column types common to all, and the rows that survive pruning.
+pub struct Plan { files: Vec<FileInfo>, kinds: Vec<Kind>, rows: u64, picks: Vec<Pick> }
+
+@derive(Copy)
+pub struct Pick { file: u64 = 0, group: u64 = 0, rows: u64 = 0 }
+
+fn kinds_of(d: [u8], m: FileMeta, names: Vec<str>, char1: bool) -> Vec<Kind> fails { Bad } {
+    let here: Vec<Kind> = []
+    for i in 0..names.len() {
+        here.push(kind_of(d, m, names[i], char1 && (names[i] == "l_returnflag" || names[i] == "l_linestatus"))?)
     }
-    if files.len() == 0 { fail bad("no Parquet files") }
-    files
+    here
 }
 
-/// Loads `names` from every file. Names in `char1` become one-byte string columns.
-pub fn load_parquet(path: str, query: str, names: Vec<str>, char1: bool) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoError } {
-    let files = parquet_files(path)?
-    // First pass: footers, types, and the rows that survive pruning.
-    let kinds: Vec<Kind> = []
-    let rows: u64 = 0
-    for f in 0..files.len() {
-        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[f]))?
-        defer { let _ = try map.close() }
-        let d = map.view_of()
-        let m = parse_footer(d)?
-        let here: Vec<Kind> = []
+/// Adds one file to the plan.
+pub fn plan_file(mut plan: Plan, path: str, len: u64, move meta_bytes: Vec<u8>, query: str, names: Vec<str>, char1: bool) fails { Bad } {
+    let meta = parse_footer(meta_bytes.view_of())?
+    let here = kinds_of(meta_bytes.view_of(), meta, names, char1)?
+    let f = plan.files.len()
+    if f == 0 {
+        for i in 0..names.len() { plan.kinds.push(here[i]) }
+    } else {
         for i in 0..names.len() {
-            here.push(kind_of(d, m, names[i], char1 && (names[i] == "l_returnflag" || names[i] == "l_linestatus"))?)
-        }
-        if f == 0 {
-            for i in 0..names.len() { kinds.push(here[i]) }
-        } else {
-            for i in 0..names.len() {
-                if here[i].ty != kinds[i].ty || here[i].scale != kinds[i].scale { fail bad("type changed between files") }
-                // A column that is optional in any file needs validity bytes.
-                if here[i].optional { kinds[i].optional = true }
-            }
-        }
-        for g in 0..m.groups.len() {
-            if pruned(query, names, here, m.groups[g]) { continue }
-            if m.groups[g].rows > MAX_ROWS - rows { fail bad("too many rows") }
-            rows = rows + m.groups[g].rows
+            if here[i].ty != plan.kinds[i].ty || here[i].scale != plan.kinds[i].scale { fail bad("type changed between files") }
+            // A column that is optional in any file needs validity bytes.
+            if here[i].optional { plan.kinds[i].optional = true }
         }
     }
-    // Lay the columns out in one buffer.
-    let dests: Vec<Dest> = []
+    for g in 0..meta.groups.len() {
+        if pruned(query, names, here, meta.groups[g]) { continue }
+        let rows = meta.groups[g].rows
+        if rows > MAX_ROWS - plan.rows { fail bad("too many rows") }
+        plan.rows = plan.rows + rows
+        plan.picks.push(Pick { file: f, group: g, rows: rows })
+    }
+    plan.files.push(FileInfo { path: path.clone(), len: len, meta_bytes: move meta_bytes, meta: move meta, kinds: move here })
+}
+
+/// Lays `rows` rows of every column out in one buffer, filling `dests`; returns its size.
+pub fn layout(kinds: Vec<Kind>, rows: u64, mut dests: Vec<Dest>) -> u64 fails { Bad } {
+    dests.clear()
     let size: u64 = 0
-    for i in 0..names.len() {
+    for i in 0..kinds.len() {
         let k = kinds[i]
         let to = Dest {}
         if k.optional {
@@ -414,59 +412,49 @@ pub fn load_parquet(path: str, query: str, names: Vec<str>, char1: bool) -> Load
         dests.push(to)
     }
     if size > MAX_BYTES { fail bad("table too large") }
-    let out = std.Vec.zeroed_u8(size)
-    let texts: Vec<Vec<u8>> = []
-    let s = Scratch {
+    size
+}
+
+/// Where column `i` of a picked row group sits in its file.
+pub fn pick_span(plan: Plan, p: Pick, names: Vec<str>, i: u64) -> ByteRange fails { Bad } {
+    let info = plan.files[p.file]
+    let k = info.kinds[i]
+    if k.leaf >= info.meta.groups[p.group].chunks.len() { fail bad("row group is missing a column") }
+    let c = info.meta.groups[p.group].chunks[k.leaf]
+    if !same(info.meta_bytes[c.name_at..c.name_at + c.name_len], names[i]) { fail bad("column chunk has the wrong name") }
+    chunk_span(c, k, p.rows, info.len)?
+}
+
+/// Decodes column `i` of a picked row group from its chunk bytes.
+pub fn decode_pick(plan: Plan, p: Pick, i: u64, chunk: [u8], mut to: Dest, mut out: Vec<u8>, mut s: Scratch) fails { Bad } {
+    let info = plan.files[p.file]
+    let k = info.kinds[i]
+    let c = info.meta.groups[p.group].chunks[k.leaf]
+    // A required column in this file, optional in another: its rows are all valid.
+    if plan.kinds[i].optional && !k.optional {
+        for r in 0..p.rows { out[to.valid_at + to.row + r] = 1 }
+    }
+    // An empty row group has chunks with no pages.
+    if p.rows == 0 { return }
+    read_chunk(chunk, c, k, p.rows, mut to, mut out, mut s)?
+}
+
+pub fn scratch() -> Scratch {
+    Scratch {
         page: [], dict: [], dict_ends: [], dict_nums: [], levels: [], index: [], text: [],
         zstd: std.compress.zstd.DecompressScratch.new(), zout: [],
     }
-    // Second pass: one column at a time, so a string column's bytes stay together.
-    for i in 0..names.len() {
-        let to = dests[i]
-        s.text.clear()
-        for f in 0..files.len() {
-            let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(files[f]))?
-            defer { let _ = try map.close() }
-            let d = map.view_of()
-            let m = parse_footer(d)?
-            let here: Vec<Kind> = []
-            for j in 0..names.len() {
-                here.push(kind_of(d, m, names[j], char1 && (names[j] == "l_returnflag" || names[j] == "l_linestatus"))?)
-            }
-            let k = here[i]
-            if k.ty != kinds[i].ty || (k.optional && !kinds[i].optional) { fail bad("file changed while reading") }
-            for g in 0..m.groups.len() {
-                if pruned(query, names, here, m.groups[g]) { continue }
-                let group_rows = m.groups[g].rows
-                if group_rows > rows - to.row { fail bad("file changed while reading") }
-                if k.leaf >= m.groups[g].chunks.len() { fail bad("row group is missing a column") }
-                let c = m.groups[g].chunks[k.leaf]
-                if !same(d[c.name_at..c.name_at + c.name_len], names[i]) { fail bad("column chunk has the wrong name") }
-                // A required column in a file, optional in another: its rows are all valid.
-                if kinds[i].optional && !k.optional {
-                    for r in 0..group_rows { out[to.valid_at + to.row + r] = 1 }
-                }
-                read_chunk(d, c, k, group_rows, mut to, mut out, mut s)?
-            }
-        }
-        if to.row != rows { fail bad("file changed while reading") }
-        let text: Vec<u8> = []
-        if kinds[i].ty == 4 { text = std.mem.replace(mut s.text, []) }
-        texts.push(move text)
-    }
+}
+
+/// The kernels' view of a laid out buffer of `rows` rows.
+pub fn table_of(kinds: Vec<Kind>, dests: Vec<Dest>, names: Vec<str>, rows: u64) -> Table {
     let cols: Vec<Col> = []
     let kept: Vec<str> = []
     for i in 0..names.len() {
         let k = kinds[i]
         let to = dests[i]
-        if k.ty == 4 {
-            to.data_at = out.len()
-            let n = texts[i].len()
-            out.resize_u8(to.data_at + n, 0)
-            out.copy_from_slice(to.data_at, texts[i].view_of(), 0, n)
-        }
         cols.push(Col { ty: k.ty, scale: k.scale, has_valid: k.optional, valid_at: to.valid_at, data_at: to.data_at, offsets_at: to.offsets_at })
         kept.push(names[i].clone())
     }
-    Loaded { d: move out, t: Table { rows: rows, cols: move cols, names: move kept } }
+    Table { rows: rows, cols: move cols, names: move kept }
 }
