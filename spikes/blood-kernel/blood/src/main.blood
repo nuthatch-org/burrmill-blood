@@ -68,7 +68,7 @@ fn load(words: Vec<str>) -> Loaded needs { std.sys.Fs } fails { Bad, std.sys.IoE
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
     try {
-        run(std.os.args())?
+        provide { std.tasks.PoolTasks } { run_any(std.os.args())? }
         0
     } catch {
         Bad.Msg { text } => {
