@@ -66,7 +66,7 @@ This repo runs in parallel. Rust `nuthatch-org/burrmill` stays live and maintain
 
 ## Pre-alpha caveat
 
-Blood is pre-alpha (pinned at v0.0.22, or the latest working release if that one fails to build). There is no backward compatibility promise before 1.0, so compiler and stdlib behavior may change between releases. Do not treat anything here as production-ready.
+Blood is pre-alpha (pinned at v0.0.25, or the latest working release if that one fails to build). There is no backward compatibility promise before 1.0, so compiler and stdlib behavior may change between releases. Do not treat anything here as production-ready.
 
 ## Roadmap
 

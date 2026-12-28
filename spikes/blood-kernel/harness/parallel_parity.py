@@ -14,11 +14,19 @@ REPEATS = 100
 
 
 def run_config(threads, morsel, fuzz):
-    seen = {"calls": 0, "identical": 0, "differences": []}
+    seen = {"calls": 0, "parquet_calls": 0, "identical": 0, "differences": []}
 
     def both(query, bkc, val=None, key=None):
-        serial = common.kernel(query, bkc, val, key)
-        cmd = [common.BLOOD_KERNEL, query, bkc]
+        # The differential suite keeps the original Parquet beside each converted BKC1.
+        parquet = os.path.splitext(bkc)[0] + ".parquet"
+        if bkc.endswith(".bkc") and os.path.isfile(parquet):
+            compare(query, parquet, val, key)
+            seen["parquet_calls"] += 1
+        return compare(query, bkc, val, key)
+
+    def compare(query, path, val, key):
+        serial = common.kernel(query, path, val, key)
+        cmd = [common.BLOOD_KERNEL, query, path]
         if query == "agg":
             cmd += [val] + ([key] if key else [])
         par = common.run(cmd + ["--threads", str(threads), "--morsel", str(morsel)])
@@ -26,7 +34,8 @@ def run_config(threads, morsel, fuzz):
         same = (serial.returncode, serial.stdout, serial.stderr) == (par.returncode, par.stdout, par.stderr)
         seen["identical"] += same
         if not same and len(seen["differences"]) < 10:
-            seen["differences"].append({"query": query, "serial": [serial.returncode, serial.stderr[:200]],
+            seen["differences"].append({"query": query, "input": os.path.basename(path),
+                                        "serial": [serial.returncode, serial.stderr[:200]],
                                         "parallel": [par.returncode, par.stderr[:200]]})
         return par
 
@@ -38,7 +47,7 @@ def run_config(threads, morsel, fuzz):
     with open(receipt) as f:
         suite = json.load(f)
     os.remove(receipt)
-    ok = not failed and seen["identical"] == seen["calls"]
+    ok = not failed and seen["parquet_calls"] > 0 and seen["identical"] == seen["calls"]
     print(f"threads={threads} morsel={morsel}: byte-identical to serial {seen['identical']}/{seen['calls']}", flush=True)
     return {"threads": threads, "morsel": morsel, "ok": ok, "totals": suite["totals"],
             "failures": suite["failures"][:10], "identical_to_serial": seen}

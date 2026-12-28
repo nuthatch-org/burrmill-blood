@@ -1,6 +1,6 @@
 # burrmill-blood repo rules
 
-- Pin Blood v0.0.22, or the latest working release if v0.0.22 fails to build. Record the exact version in every benchmark receipt.
+- Pin Blood v0.0.25, or the latest working release if v0.0.25 fails to build. Record the exact version in every benchmark receipt.
 - Zero AI attribution in commits, issues, PRs, docs, and code comments. Commit author: Petko Pavlovski.
 - Zero em dashes anywhere. Use commas, colons, parentheses, or `->` instead.
 - Differential testing is required: results must match Rust burrmill and a pinned DuckDB version exactly (100%).
