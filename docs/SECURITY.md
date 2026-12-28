@@ -19,6 +19,6 @@
 
 ## Pre-alpha Blood runtime caveats
 
-- Blood v0.0.22 is pre-alpha. Its compiler, runtime, and stdlib have not had a security review by this project, and memory-safety or bounds guarantees may be incomplete.
+- Blood v0.0.25 is pre-alpha. Its compiler, runtime, and stdlib have not had a security review by this project, and memory-safety or bounds guarantees may be incomplete.
 - Treat Blood binaries as untrusted for untrusted inputs: run them on trusted local data, inside an OS sandbox or container with memory and CPU limits and no network, when processing files from outside sources.
 - Pin the Blood version and record it, so behavior changes between releases are visible.
